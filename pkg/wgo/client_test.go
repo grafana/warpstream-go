@@ -81,6 +81,8 @@ func newTestWarpstreamClient(t *testing.T, topic string, numPartitions int32, op
 	return c, cluster, clusterAddr, vnet
 }
 
+// TestProduceMaxVersions_CapsProduceAndApiVersions checks that the version table
+// given to kgo caps Produce at ProduceAPIVersion and ApiVersions at v4.
 func TestProduceMaxVersions_CapsProduceAndApiVersions(t *testing.T) {
 	v := produceMaxVersions()
 
@@ -93,6 +95,8 @@ func TestProduceMaxVersions_CapsProduceAndApiVersions(t *testing.T) {
 	assert.Equal(t, apiVersionsMaxVersion, apiVersions)
 }
 
+// TestWarpstreamClient_ApiVersionsRequestVersion checks that every ApiVersions
+// request the client sends to a broker while producing is at the v4 cap.
 func TestWarpstreamClient_ApiVersionsRequestVersion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const topic = "test-topic"
