@@ -93,6 +93,45 @@ func TestProduceMaxVersions_CapsProduceAndApiVersions(t *testing.T) {
 	assert.Equal(t, apiVersionsMaxVersion, apiVersions)
 }
 
+func TestWarpstreamClient_ApiVersionsRequestVersion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const topic = "test-topic"
+
+		vnet := &kfake.VirtualNetwork{}
+		cluster, clusterAddr := testkafka.CreateCluster(t, 1, topic, testkafka.WithVirtualNetwork(vnet))
+
+		// Registered before the client exists, so the first connection is seen too.
+		var (
+			mu       sync.Mutex
+			versions []int16
+		)
+		cluster.ControlKey(kmsg.ApiVersions.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			mu.Lock()
+			versions = append(versions, req.GetVersion())
+			mu.Unlock()
+			return nil, nil, false
+		})
+
+		c, err := NewWarpstreamClient(nil, prometheus.NewPedanticRegistry(), append(testWarpstreamOpts(clusterAddr, topic), WithDialer(vnet.DialContext))...)
+		require.NoError(t, err)
+		t.Cleanup(c.Close)
+
+		results := c.ProduceSync(t.Context(), []*kgo.Record{
+			{Topic: topic, Partition: 0, Value: []byte("v"), Timestamp: time.Now()},
+		})
+		require.Len(t, results, 1)
+		require.NoError(t, results[0].Err)
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.NotEmpty(t, versions)
+		for _, v := range versions {
+			assert.Equal(t, apiVersionsMaxVersion, v)
+		}
+	})
+}
+
 func TestWarpstreamClient_ProduceSync(t *testing.T) {
 	const topic = "test-topic"
 
