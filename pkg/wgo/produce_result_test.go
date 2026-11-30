@@ -891,3 +891,56 @@ func TestProduceResult_WireFailuresKeepRetryabilityInCodeOnlyResponses(t *testin
 		})
 	}
 }
+
+// A shared response is scoped, not re-ordered: the first owned non-zero code
+// decides, so unsplit admission does not give a terminal code precedence over an
+// earlier retryable one carried in the same response.
+func TestScopedProduceResult_SharedResponseErrorOrder(t *testing.T) {
+	tp0 := topicPartition{topic: "t", partition: 0}
+	tp1 := topicPartition{topic: "t", partition: 1}
+	tp2 := topicPartition{topic: "t", partition: 2}
+	own := map[topicPartition]struct{}{tp0: {}, tp1: {}}
+	resp := func(codes ...int16) ProduceResult {
+		parts := make([]kmsg.ProduceResponseTopicPartition, len(codes))
+		for i, c := range codes {
+			parts[i] = makeProduceResponseTopicPartition(int32(i), c)
+		}
+		return ProduceResult{resp: makeProduceResponse(11, 0, makeProduceResponseTopic("t", parts...))}
+	}
+
+	t.Run("an earlier retryable owned code wins over a later terminal one", func(t *testing.T) {
+		scoped := scopeProduceResultToPartitions(resp(kerr.RequestTimedOut.Code, kerr.TopicAuthorizationFailed.Code), own)
+		assert.ErrorIs(t, scoped.error(), kerr.RequestTimedOut)
+	})
+
+	t.Run("an earlier terminal owned code wins over a later retryable one", func(t *testing.T) {
+		scoped := scopeProduceResultToPartitions(resp(kerr.TopicAuthorizationFailed.Code, kerr.RequestTimedOut.Code), own)
+		assert.ErrorIs(t, scoped.error(), kerr.TopicAuthorizationFailed)
+	})
+
+	t.Run("an unrelated terminal partition error is ignored", func(t *testing.T) {
+		scoped := scopeProduceResultToPartitions(resp(kerrNoError, kerrNoError, kerr.TopicAuthorizationFailed.Code), own)
+		assert.NoError(t, scoped.error())
+		assert.False(t, scoped.allOwned)
+		_, owned := scoped.own[tp2]
+		assert.False(t, owned)
+	})
+
+	t.Run("an omitted owned partition stays pending", func(t *testing.T) {
+		a, err := newProduceResultAccumulator([]encodedTopicPartitionRecords{
+			newEncodedTopicPartitionRecords("t", 0, []*kgo.Record{{Value: []byte("a")}}),
+			newEncodedTopicPartitionRecords("t", 1, []*kgo.Record{{Value: []byte("b")}}),
+		})
+		require.NoError(t, err)
+		// Partition 1's own entry is missing; foreign partition 2 is present.
+		omitted := ProduceResult{resp: makeProduceResponse(11, 0, makeProduceResponseTopic("t",
+			makeProduceResponseTopicPartition(0, kerrNoError),
+			makeProduceResponseTopicPartition(2, kerrNoError),
+		))}
+		a.accumulate(scopeProduceResultToPartitions(omitted, own))
+		assert.False(t, a.done())
+		pending := a.remaining()
+		require.Len(t, pending, 1)
+		assert.Equal(t, int32(1), pending[0].partition)
+	})
+}

@@ -98,7 +98,8 @@ func (c *ClusterBuffer[W]) Add(ctx context.Context, item promised[W]) {
 }
 
 // MultiAdd is Add for a batch of items: the same per-item completion contract,
-// binned by destination agent in a single pass.
+// binned by destination agent in a single pass. An agent's items may end up in
+// different flushes; use multiAddNoOverflowSplit when they must share one.
 func (c *ClusterBuffer[W]) MultiAdd(ctx context.Context, items []promised[W]) {
 	if len(items) == 0 {
 		return
@@ -107,7 +108,21 @@ func (c *ClusterBuffer[W]) MultiAdd(ctx context.Context, items []promised[W]) {
 	for i, p := range items {
 		wrapped[i] = c.wrap(ctx, p)
 	}
-	c.addToBuffers(ctx, wrapped)
+	c.addToBuffers(ctx, wrapped, false)
+}
+
+// multiAddNoOverflowSplit is MultiAdd that never splits one agent's items across
+// flushes on overflow. Items bound for different agents still go to different
+// buffers and requests.
+func (c *ClusterBuffer[W]) multiAddNoOverflowSplit(ctx context.Context, items []promised[W]) {
+	if len(items) == 0 {
+		return
+	}
+	wrapped := make([]promised[W], len(items))
+	for i, p := range items {
+		wrapped[i] = c.wrap(ctx, p)
+	}
+	c.addToBuffers(ctx, wrapped, true)
 }
 
 // wrap layers p's done with two hooks:
@@ -170,8 +185,8 @@ func (c *ClusterBuffer[W]) wrap(ctx context.Context, p promised[W]) promised[W] 
 }
 
 // addToBuffers bins items by destination and dispatches them to the matching
-// per-agent buffer.
-func (c *ClusterBuffer[W]) addToBuffers(ctx context.Context, items []promised[W]) {
+// per-agent buffer, admitting each subset whole when keepTogether is set.
+func (c *ClusterBuffer[W]) addToBuffers(ctx context.Context, items []promised[W], keepTogether bool) {
 	if len(items) == 0 {
 		return
 	}
@@ -199,7 +214,11 @@ func (c *ClusterBuffer[W]) addToBuffers(ctx context.Context, items []promised[W]
 			}
 			continue
 		}
-		buffer.MultiAdd(agentItems)
+		if keepTogether {
+			buffer.multiAddNoOverflowSplit(agentItems)
+		} else {
+			buffer.MultiAdd(agentItems)
+		}
 	}
 }
 
