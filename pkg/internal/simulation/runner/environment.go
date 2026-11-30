@@ -26,6 +26,10 @@ import (
 // surface for it.
 const produceAPIVersion int16 = 11
 
+// apiVersionsMaxVersion mirrors the ApiVersions cap in pkg/wgo/client.go, so
+// the kgo baseline connects to WarpStream agents the same way wgo does.
+const apiVersionsMaxVersion int16 = 4
+
 const (
 	// topicName is the single topic every scenario produces to.
 	topicName = "wgo-simulation"
@@ -404,6 +408,7 @@ func newKgoClient(addr string, extra ...kgo.Opt) (*kgo.Client, error) {
 	// the topic name on the wire, matching what the client emits.
 	v := kversion.Stable()
 	v.SetMaxKeyVersion(kmsg.Produce.Int16(), produceAPIVersion)
+	v.SetMaxKeyVersion(kmsg.ApiVersions.Int16(), apiVersionsMaxVersion)
 
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(addr),
