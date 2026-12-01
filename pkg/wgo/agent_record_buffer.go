@@ -35,7 +35,10 @@ type AgentFlushFunc[W routedBatch[W]] func(ctx context.Context, nodeID int32, wi
 //     many concurrent client processes producing to the same Warpstream
 //     cluster, and lingering lets us amortise the Produce request cost. A
 //     batch still flushes early when adding the next item would exceed the
-//     byte cap, so linger is an upper bound on batching delay, not a floor.
+//     standalone-estimate budget, so linger is an upper bound on batching
+//     delay, not a floor. multiAddNoOverflowSplit flushes pending contents
+//     before items that do not fit together, and flushes items larger than the
+//     budget at once.
 //   - Each flush runs in its own goroutine so the buffer can immediately
 //     start accumulating the next batch. This means multiple Produce
 //     requests to the same agent can be in flight concurrently. There is
@@ -84,10 +87,8 @@ func (a *AgentBuffer[W]) Add(p promised[W]) {
 		return
 	}
 
-	// A fitting item is added directly, skipping the chunk slice and the split. An
-	// item that overflows batchMaxBytes must be split so no flushed per-partition
-	// batch is rejected MessageTooLarge; that case delegates to MultiAdd rather
-	// than duplicating the split here.
+	// Fitting items skip splitter allocation. Oversized items reuse MultiAdd's
+	// splitter for unencoded records; already-encoded items stay whole.
 	if p.item.uncompressedWireBytes() > int64(a.batchMaxBytes) {
 		a.MultiAdd([]promised[W]{p})
 		return
@@ -107,7 +108,9 @@ func (a *AgentBuffer[W]) Add(p promised[W]) {
 	a.mu.Unlock()
 }
 
-// MultiAdd is Add for a batch of items.
+// MultiAdd is Add for a batch of items. An overflow can flush part-way through,
+// so the items may end up in different flushes; use multiAddNoOverflowSplit when
+// they must share one.
 func (a *AgentBuffer[W]) MultiAdd(items []promised[W]) {
 	incoming := 0
 	for i := range items {
@@ -117,11 +120,9 @@ func (a *AgentBuffer[W]) MultiAdd(items []promised[W]) {
 		return
 	}
 
-	// Split any item whose own RecordBatch would exceed batchMaxBytes into
-	// chunks that each fit, so no single flushed per-partition batch can be
-	// rejected MessageTooLarge. Chunks are added one at a time below, and
-	// because each is <= batchMaxBytes the overflow check keeps
-	// nextProduceWireBytes (and therefore every per-partition batch) within the cap.
+	// Split unencoded items by their standalone estimates; encoded items stay
+	// whole. Admission checks those estimates before merging, so the merged
+	// batch can still exceed the budget.
 	chunks := make([]promised[W], 0, len(items))
 	for _, p := range items {
 		chunks = append(chunks, splitPromisedRoutedBatchByBatchMaxBytes(p, a.batchMaxBytes)...)
@@ -145,6 +146,48 @@ func (a *AgentBuffer[W]) MultiAdd(items []promised[W]) {
 	a.mu.Unlock()
 }
 
+// multiAddNoOverflowSplit is MultiAdd that keeps items in one flush. It flushes
+// pending items first when needed and oversized groups immediately.
+// Input with no records is ignored; callbacks are not invoked.
+func (a *AgentBuffer[W]) multiAddNoOverflowSplit(items []promised[W]) {
+	var (
+		records    int
+		groupBytes int64
+	)
+	for _, p := range items {
+		records += p.item.recordCount()
+		groupBytes += p.item.uncompressedWireBytes()
+	}
+	if records == 0 {
+		return
+	}
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		for _, p := range items {
+			p.done(ProduceResult{err: errBufferClosed})
+		}
+		return
+	}
+
+	if a.nextProduceRecords > 0 && a.nextProduceWireBytes+groupBytes > int64(a.batchMaxBytes) {
+		a.startFlushLocked()
+	}
+
+	// No per-entry overflow check: it would split a group larger than the budget.
+	a.nextProduceItems = append(a.nextProduceItems, items...)
+	a.nextProduceRecords += records
+	a.nextProduceWireBytes += groupBytes
+
+	if groupBytes > int64(a.batchMaxBytes) {
+		a.startFlushLocked()
+	} else {
+		a.maybeStartNextFlushTimerLocked()
+	}
+	a.mu.Unlock()
+}
+
 // maybeStartNextFlushTimerLocked starts the linger flush timer when work is pending and no
 // timer is already running. Caller must hold a.mu.
 func (a *AgentBuffer[W]) maybeStartNextFlushTimerLocked() {
@@ -153,17 +196,13 @@ func (a *AgentBuffer[W]) maybeStartNextFlushTimerLocked() {
 	}
 }
 
-// addToNextProduceLocked appends one item (already <= batchMaxBytes) to the
-// pending produce, flushing first when it wouldn't fit. Items are never merged
-// here: same-partition entries are coalesced into one wire batch at flush time
-// (startFlushLocked), which keeps each item's done untouched. Caller must hold
-// a.mu.
+// addToNextProduceLocked preserves each item's callback until flush-time
+// merging. Overflow flushes pending items first; an oversized item stays
+// whole. Caller must hold a.mu.
 func (a *AgentBuffer[W]) addToNextProduceLocked(p promised[W]) {
-	// uncompressedWireBytes() sizes each item as a standalone RecordBatch (own
-	// header, 0-based offsets). Same-partition items merge into one batch at flush,
-	// so this usually over-counts — chiefly one header per merged-in item — and
-	// tends to flush early. It is an estimate, not exact: merging re-bases offsets
-	// and timestamp deltas, which can slightly grow record-body varints.
+	// Standalone estimates count separate batch headers and zero-based offsets.
+	// Merging removes headers but re-bases offsets and timestamps, so the sum
+	// is not a hard bound on the merged encoding.
 	addBytes := p.item.uncompressedWireBytes()
 	if a.nextProduceRecords > 0 && a.nextProduceWireBytes+addBytes > int64(a.batchMaxBytes) {
 		a.startFlushLocked()
@@ -205,8 +244,9 @@ func (a *AgentBuffer[W]) startFlushLocked() {
 	}
 	if a.nextProduceFlushTimer != nil {
 		// Stop's return value is intentionally ignored: a concurrently-firing
-		// timer's callback (timerFlush) blocks on a.mu and, once it acquires
-		// it, finds the buffer empty and is a no-op via startFlushLocked.
+		// timer's callback (timerFlush) blocks on a.mu. If the holder admits
+		// more items before unlocking, the callback flushes them early; a group
+		// stays whole because admission completes under the same lock.
 		a.nextProduceFlushTimer.Stop()
 		a.nextProduceFlushTimer = nil
 	}
