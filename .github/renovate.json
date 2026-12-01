@@ -21,7 +21,7 @@
     "osvVulnerabilityAlerts": true,
     "packageRules": [
         {
-            "description": "Keep franz-go on what Mimir ships, so a wgo release does not move Mimir forward on revendor (see #108, #129)",
+            "description": "Don't go past franz-go 1.22.2, the version Mimir is upgrading to: a newer wgo requirement would force Mimir onto it when Mimir updates wgo (see #108, #129)",
             "matchManagers": [
                 "gomod"
             ],
