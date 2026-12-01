@@ -17,7 +17,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-func TestHedger_AdmissionSplitCreditsBothSuccesses(t *testing.T) {
+func TestHedger_HedgeGroupCreditsAllPartitions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		releaseSecond := make(chan struct{})
 		producer := newMockDirectProducer()
@@ -63,9 +63,10 @@ func TestHedger_AdmissionSplitCreditsBothSuccesses(t *testing.T) {
 			result = <-out
 		}
 		h.Close()
-		t.Logf("returned before second success=%v; final error=%v; successful physical requests=%d", early, result.result.error(), len(producer.recordedCalls()))
 		assert.False(t, early)
 		assert.NoError(t, result.result.error())
+		// The other caller's record is flushed alone; our group goes out whole.
+		assert.ElementsMatch(t, []map[int32][]int{{2: {180}}, {0: {150}, 1: {150}}}, carriedRecordSizes(producer.recordedCalls()))
 	})
 }
 
@@ -87,7 +88,7 @@ func admissionSplitResponse(errCodes map[topicPartition]int16) *kmsg.ProduceResp
 // foreignRecordSize is the value size marking another caller's records.
 const foreignRecordSize = 100
 
-func TestHedger_AdmissionSplitDoesNotCreditOtherCallersRecords(t *testing.T) {
+func TestHedger_HedgeGroupDoesNotCreditOtherCallersRecords(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		releaseSecond := make(chan struct{})
 		producer := newMockDirectProducer()
@@ -145,15 +146,14 @@ func TestHedger_AdmissionSplitDoesNotCreditOtherCallersRecords(t *testing.T) {
 			result = <-out
 		}
 		h.Close()
-		t.Logf("returned before own second result=%v; final error=%v", early, result.result.error())
 		assert.False(t, early)
 		assert.ErrorIs(t, result.result.error(), kerr.RequestTimedOut)
-		calls := producer.recordedCalls()
-		assert.NotEmpty(t, calls)
+		// The other caller's records are flushed apart from our group.
+		assert.ElementsMatch(t, []map[int32][]int{{0: {foreignRecordSize}, 1: {foreignRecordSize}}, {0: {150}, 1: {150}}}, carriedRecordSizes(producer.recordedCalls()))
 	})
 }
 
-func TestHedger_AdmissionSplitKeepsTerminalFailure(t *testing.T) {
+func TestHedger_HedgeGroupPreservesTerminalFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		releaseTerminal := make(chan struct{})
 		producer := newMockDirectProducer()
@@ -206,11 +206,12 @@ func TestHedger_AdmissionSplitKeepsTerminalFailure(t *testing.T) {
 			result = <-out
 		}
 		h.Close()
-		nodeIDs := producer.recordedCallNodeIDs()
-		t.Logf("returned before terminal result=%v; final error=%v; contacted agents=%v", early, result.result.error(), nodeIDs)
+		calls := producer.recordedCalls()
 		assert.False(t, early)
 		assert.ErrorIs(t, result.result.error(), kerr.TopicAuthorizationFailed)
-		assert.NotContains(t, nodeIDs, int32(3))
+		assert.NotContains(t, producer.recordedCallNodeIDs(), int32(3))
+		// The terminal error comes from the request carrying our whole group.
+		assert.ElementsMatch(t, []map[int32][]int{{2: {180}}, {0: {150}, 1: {150}}}, carriedRecordSizes(calls))
 	})
 }
 
@@ -242,6 +243,22 @@ func newHedgeSplitTestHedger(producer DirectProducer, maxAgents int, linger time
 
 func hedgeSplitTestEstimate(n int) int64 {
 	return routedEncodedTopicPartitionRecords{encodedTopicPartitionRecords: hedgeSplitTestPart(0, n)}.uncompressedWireBytes()
+}
+
+// carriedRecordSizes returns, per call, each partition's record value sizes. It
+// is order-independent within a call; callers compare calls with ElementsMatch.
+func carriedRecordSizes(calls []mockDirectProducerCall) []map[int32][]int {
+	out := make([]map[int32][]int, len(calls))
+	for i, c := range calls {
+		out[i] = map[int32][]int{}
+		for _, p := range c.partitions {
+			for _, r := range decodeBatch(p.encoded) {
+				out[i][p.partition] = append(out[i][p.partition], len(r.Value))
+			}
+			slices.Sort(out[i][p.partition])
+		}
+	}
+	return out
 }
 
 // carriedPartitions returns each recorded call's partitions in a stable order.
@@ -449,7 +466,8 @@ func TestHedger_ProduceSyncMetricsAfterOversizedGroupFallback(t *testing.T) {
 		assert.Equal(t, uint64(1), cnt)
 		assert.Equal(t, 2.0, sum)
 		assert.Equal(t, 1.0, testutil.ToFloat64(m.hedgeWinsTotal))
-		assert.Equal(t, 1.0, testutil.ToFloat64(m.produceRequestsHedgeTotal), "one flush for the whole group")
+		// The oversized group must stay together in one hedge request.
+		assert.Equal(t, 1.0, testutil.ToFloat64(m.produceRequestsHedgeTotal))
 		fc, _ := histogramCountSum(t, m.produceRequestsAttemptsFailure.(prometheus.Histogram))
 		assert.Equal(t, uint64(0), fc)
 		assert.Equal(t, 1.0, testutil.ToFloat64(m.hedgeTriggers[hedgeTriggerPrimaryFailure]))
@@ -540,7 +558,8 @@ func TestHedger_ProduceSyncMetricsTerminalFailure(t *testing.T) {
 		assert.Equal(t, uint64(0), cnt)
 		fc, sum := histogramCountSum(t, m.produceRequestsAttemptsFailure.(prometheus.Histogram))
 		assert.Equal(t, uint64(1), fc)
-		assert.Equal(t, 2.0, sum, "primary plus one fallback wave")
+		// Two attempts: the primary, and the fallback wave that hit the terminal error.
+		assert.Equal(t, 2.0, sum)
 		assertAttemptedMatchesCalls(t, m, producer.recordedCalls())
 	})
 }
@@ -588,10 +607,13 @@ func TestHedger_ProduceSyncMetricsOwnedFailureThenSuccess(t *testing.T) {
 		assert.Equal(t, 0.0, failedRequests(m))
 		cnt, sum := histogramCountSum(t, m.produceRequestsAttemptsSuccess.(prometheus.Histogram))
 		assert.Equal(t, uint64(1), cnt)
-		assert.Equal(t, 3.0, sum, "primary plus two fallback waves")
+		// Three attempts: the primary, the fallback with the owned failure, and the
+		// fallback that completed the group.
+		assert.Equal(t, 3.0, sum)
 		fc, _ := histogramCountSum(t, m.produceRequestsAttemptsFailure.(prometheus.Histogram))
 		assert.Equal(t, uint64(0), fc)
-		assert.Equal(t, 2.0, testutil.ToFloat64(m.produceRequestsHedgeTotal), "one flush per wave")
+		// Each fallback wave is one hedge request: the group is never split within a wave.
+		assert.Equal(t, 2.0, testutil.ToFloat64(m.produceRequestsHedgeTotal))
 		assert.Equal(t, [][]int32{{0, 1}, {0, 1}}, carriedPartitions(producer.recordedCalls()[1:]))
 		assertAttemptedMatchesCalls(t, m, producer.recordedCalls())
 	})

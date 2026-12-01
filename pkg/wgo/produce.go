@@ -93,8 +93,6 @@ func recordEstimateBytes(r *kgo.Record, offsetDelta int32, tsDelta int64) int64 
 }
 
 // singleRecordBatchEstimateBytes estimates r as a standalone uncompressed batch.
-// Produce and ProduceSync use it for client-side record admission; exceeding
-// BatchMaxBytes rejects the record regardless of the server's own limits.
 func singleRecordBatchEstimateBytes(r *kgo.Record) int64 {
 	return recordBatchHeaderBytes + recordEstimateBytes(r, 0, 0)
 }

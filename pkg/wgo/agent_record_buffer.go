@@ -146,9 +146,9 @@ func (a *AgentBuffer[W]) MultiAdd(items []promised[W]) {
 	a.mu.Unlock()
 }
 
-// multiAddNoOverflowSplit is MultiAdd that keeps the items together: it flushes
-// pending items first when they would overflow, and flushes items larger than
-// the budget at once.
+// multiAddNoOverflowSplit is MultiAdd that keeps items in one flush. It flushes
+// pending items first when needed and oversized groups immediately.
+// Input with no records is ignored; callbacks are not invoked.
 func (a *AgentBuffer[W]) multiAddNoOverflowSplit(items []promised[W]) {
 	var (
 		records    int

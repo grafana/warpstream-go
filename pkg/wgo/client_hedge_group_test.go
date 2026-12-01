@@ -51,7 +51,7 @@ func TestWarpstreamClient_ProduceHedgeGroupStaysInOneRequest(t *testing.T) {
 
 		// partitions a and b share a primary and a fallback; foreign has another
 		// primary but the same fallback.
-		var a, b, foreign, primary, other, fallback int32 = -1, -1, -1, -1, -1, -1
+		var a, b, foreign, primary, fallback int32 = -1, -1, -1, -1, -1
 	search:
 		for x := range int32(numPartitions) {
 			cx := c.demoter.Candidates(topic, x, 2)
@@ -63,13 +63,15 @@ func TestWarpstreamClient_ProduceHedgeGroupStaysInOneRequest(t *testing.T) {
 				for z := range int32(numPartitions) {
 					cz := c.demoter.Candidates(topic, z, 2)
 					if len(cz) == 2 && cz[0].NodeID != cx[0].NodeID && cz[1].NodeID == cx[1].NodeID && cz[0].NodeID != cx[1].NodeID {
-						a, b, foreign, primary, other, fallback = x, y, z, cx[0].NodeID, cz[0].NodeID, cx[1].NodeID
+						a, b, foreign, primary, fallback = x, y, z, cx[0].NodeID, cx[1].NodeID
 						break search
 					}
 				}
 			}
 		}
-		require.NotEqual(t, int32(-1), a, "no partitions with the required primary/fallback layout")
+		// -1 means the search found no partitions with the required layout: two sharing
+		// a primary and fallback, plus one with another primary and the same fallback.
+		require.NotEqual(t, int32(-1), a)
 
 		var (
 			mu               sync.Mutex
@@ -112,7 +114,6 @@ func TestWarpstreamClient_ProduceHedgeGroupStaysInOneRequest(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 		})
-		_ = other
 
 		results := make(chan error, 3)
 		cb := func(_ *kgo.Record, err error) { results <- err }
