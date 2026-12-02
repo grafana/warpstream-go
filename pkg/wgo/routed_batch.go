@@ -1,6 +1,10 @@
 package wgo
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+)
 
 // routedBatch is the per-item behavior the generic buffer delegates to: the
 // routing key and decision, the accounting sizes, and the split/merge
@@ -53,6 +57,7 @@ func splitPromisedRoutedBatchByBatchMaxBytes[W routedBatch[W]](in promised[W], b
 	if len(chunks) <= 1 {
 		return []promised[W]{in}
 	}
+	assert.Reachable("one partition's records are split across flushes", nil)
 
 	// Capture the done func, not in itself: referencing in.done directly would
 	// make the closure retain all of in until the last chunk completes.

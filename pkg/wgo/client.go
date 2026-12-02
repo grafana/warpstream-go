@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -426,6 +427,7 @@ func (b *refreshBackoff) advance() {
 	// time.Duration is an int64. Doubling past MaxInt64 wraps negative.
 	// At or below half the ceiling, delay*2 still fits and stays within it.
 	if b.delay > b.ceiling/2 {
+		assert.Reachable("on-demand metadata refreshes back off to the ceiling", nil)
 		b.delay = b.ceiling
 		return
 	}
