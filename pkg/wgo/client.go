@@ -23,6 +23,12 @@ import (
 // which we do not need today.
 const ProduceAPIVersion int16 = 11
 
+// franz-go's default kgo.MetadataMinAge, and the smallest it accepts.
+const (
+	kgoDefaultMetadataMinAge = 5 * time.Second
+	kgoMinMetadataMinAge     = 10 * time.Millisecond
+)
+
 // apiVersionsMaxVersion caps the ApiVersions request, which franz-go sends
 // before any version negotiation. WarpStream agents close the connection on
 // v5 (sent from franz-go v1.22) instead of replying UNSUPPORTED_VERSION.
@@ -725,13 +731,17 @@ func recordErrFromResult(res ProduceResult, topic string, partition int32) error
 // connection management and metadata. It wires the kprom transport-metrics
 // hook (registered on reg) alongside any caller hooks from cfg.
 func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kgo.Client, error) {
+	// franz-go rejects a max age below its min age, which defaults to 5s and
+	// may not go below 10ms; Validate accepts any positive refresh interval.
+	metadataMaxAge := max(cfg.MetadataRefreshInterval, kgoMinMetadataMinAge)
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Address...),
 		kgo.ClientID(cfg.ClientID),
 		kgo.WithLogger(logger),
 		kgo.DialTimeout(cfg.DialTimeout),
 		kgo.RequestTimeoutOverhead(cfg.WriteTimeout),
-		kgo.MetadataMaxAge(cfg.MetadataRefreshInterval),
+		kgo.MetadataMaxAge(metadataMaxAge),
+		kgo.MetadataMinAge(min(metadataMaxAge, kgoDefaultMetadataMinAge)),
 
 		// Disable franz-go's own buffered-records / buffered-bytes caps. The
 		// produce path is enforced one level up.

@@ -1592,6 +1592,30 @@ func TestNewWarpstreamClient_UsesLoggerForEmbeddedClient(t *testing.T) {
 	})
 }
 
+// TestNewWarpstreamClient_ShortMetadataRefreshInterval verifies that a refresh
+// interval below franz-go's default 5s metadata min age, which Validate accepts,
+// still builds a working client.
+func TestNewWarpstreamClient_ShortMetadataRefreshInterval(t *testing.T) {
+	const topic = "test-topic"
+
+	for _, interval := range []time.Duration{time.Second, time.Millisecond} {
+		t.Run(interval.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, _, _, _ := newTestWarpstreamClient(t, topic, 1,
+					WithMetadataRefreshInterval(interval),
+					WithOnDemandMetadataRefreshInterval(interval),
+				)
+
+				results := c.ProduceSync(t.Context(), []*kgo.Record{
+					{Topic: topic, Partition: 0, Value: []byte("v"), Timestamp: time.Now()},
+				})
+				require.Len(t, results, 1)
+				require.NoError(t, results[0].Err)
+			})
+		})
+	}
+}
+
 func TestLog(t *testing.T) {
 	t.Run("emits when the level is enabled", func(t *testing.T) {
 		var buf bytes.Buffer
