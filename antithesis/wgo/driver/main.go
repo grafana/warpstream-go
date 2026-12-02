@@ -1,0 +1,294 @@
+// Command driver is the Antithesis workload for the wgo client. It runs the
+// real client in-process against fake WarpStream agents, produces records
+// that describe themselves, serves the store the agents persist records to,
+// and checks what the client reports against what the agents stored.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"math"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+	"github.com/antithesishq/antithesis-sdk-go/lifecycle"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+	"hegel.dev/go/hegel"
+
+	"github.com/grafana/warpstream-go/antithesis/wgo/internal/proto"
+)
+
+func main() {
+	log.SetFlags(log.Lmicroseconds | log.LUTC)
+	log.SetOutput(os.Stdout)
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sig
+		log.Printf("driver shutting down")
+		os.Exit(0)
+	}()
+
+	hosts := strings.Split(envOr("AGENTS", "agent1,agent2,agent3,agent4"), ",")
+	var (
+		agents []int32
+		seeds  []string
+	)
+	for i, h := range hosts {
+		agents = append(agents, proto.AgentNodeID(i))
+		seeds = append(seeds, h+":9092")
+	}
+
+	m := newModel()
+	ctl := newController(envOr("CONTROL_PATH", "/control/control.json"), agents)
+	if err := ctl.init(); err != nil {
+		log.Fatalf("write control: %v", err)
+	}
+	go serveStore(m)
+
+	waitForAgents(seeds)
+
+	mc := &machine{m: m, ctl: ctl, seeds: seeds, closing: map[int]closeWatch{}}
+	mc.eventuallyDisabled = os.Getenv("DRIVER_EVENTUALLY_DISABLED") != ""
+	mc.gen.Store(1)
+	var h *clientHandle
+	for {
+		var err error
+		h, err = newClientHandle(1, setupConfig(), seeds, m)
+		if err == nil {
+			break
+		}
+		log.Printf("waiting for the first client: %v", err)
+		time.Sleep(time.Second)
+	}
+	mc.cur.Store(h)
+	log.Printf("client 1: %s", h.cfg)
+	waitForProduce(mc)
+
+	lifecycle.SetupComplete(map[string]any{"agents": len(agents)})
+	log.Printf("setup complete; waiting for /workload-active")
+	for {
+		if _, err := os.Stat("/workload-active"); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	assert.Reachable("the workload starts", nil)
+	m.active.Store(true)
+	log.Printf("workload active")
+
+	if s := os.Getenv("DRIVER_EVENTUALLY_AFTER"); s != "" {
+		secs, err := strconv.Atoi(s)
+		if err != nil {
+			log.Fatalf("DRIVER_EVENTUALLY_AFTER: %v", err)
+		}
+		time.AfterFunc(time.Duration(secs)*time.Second, mc.runEventually)
+	}
+
+	hegel.Workload(func(tc hegel.TestCase) {
+		hegel.RunStateful(tc, mc,
+			hegel.WithConcurrency(),
+			hegel.WithStatefulStepCount(math.MaxInt),
+			hegel.WithAlwaysCheckInvariants("InvariantNothingOverdue"),
+		)
+	},
+		hegel.WithPhases(hegel.PhaseGenerate),
+		hegel.WithBackend(hegel.BackendURandom),
+		hegel.WithDatabase(""),
+		hegel.SuppressHealthCheck(hegel.AllHealthChecks()...),
+	)
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func itoa(n int32) string { return strconv.Itoa(int(n)) }
+
+func serveStore(m *model) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /store", func(w http.ResponseWriter, r *http.Request) {
+		var req proto.StoreRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		m.store(req.Agent, req.Records)
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, _ *http.Request) {
+		n, _ := m.outstandingSummary(0)
+		fmt.Fprintf(w, "outstanding=%d acked=%d failed=%d rejected=%d stored=%d duplicates=%d failed_but_stored=%d\n",
+			n, m.acked.Load(), m.failed.Load(), m.rejects.Load(), m.storedN.Load(), m.dupes.Load(), m.lateFail.Load())
+	})
+	srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	log.Fatal(srv.ListenAndServe())
+}
+
+// agentAnswers reports whether the agent at addr answers a Metadata request.
+func agentAnswers(addr string) error {
+	cl, err := kgo.NewClient(kgo.SeedBrokers(addr), kgo.DialTimeout(time.Second), kgo.RequestRetries(0))
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err = cl.Request(ctx, kmsg.NewPtrMetadataRequest())
+	return err
+}
+
+func waitForAgents(seeds []string) {
+	last := map[string]string{}
+	for {
+		ready := 0
+		for _, s := range seeds {
+			err := agentAnswers(s)
+			msg := "ok"
+			if err != nil {
+				msg = err.Error()
+			} else {
+				ready++
+			}
+			if last[s] != msg {
+				log.Printf("agent %s: %s", s, msg)
+				last[s] = msg
+			}
+		}
+		if ready == len(seeds) {
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// waitForProduce produces one record to every partition until all are
+// acknowledged, so setup completes only once the system serves produces.
+func waitForProduce(mc *machine) {
+	for attempt := 1; ; attempt++ {
+		ok := produceEveryPartition(mc, 10*time.Second)
+		if ok {
+			return
+		}
+		log.Printf("setup produce attempt %d not fully acknowledged", attempt)
+		time.Sleep(time.Second)
+	}
+}
+
+// produceEveryPartition produces one fixed record to every partition the
+// agents serve, and reports whether all were acknowledged.
+func produceEveryPartition(mc *machine, timeout time.Duration) bool {
+	h := mc.client()
+	var (
+		ops     []*op
+		records []*kgo.Record
+	)
+	for _, t := range []struct {
+		topic string
+		n     int32
+	}{{proto.MainTopic, proto.MainPartitions}, {proto.GrowTopic, mc.ctl.grown()}} {
+		for p := int32(0); p < t.n; p++ {
+			id := mc.m.nextID.Add(1) - 1
+			spec := proto.Spec{ID: id, Topic: t.topic, Partition: p, Value: []byte("probe"), Hooked: h.cfg.hooks}
+			rec := &kgo.Record{Topic: t.topic, Partition: p, Value: spec.Value,
+				Headers: []kgo.RecordHeader{{Key: proto.MetaHeader, Value: []byte(spec.Meta())}}}
+			o := &op{spec: spec, rec: rec, client: h, kind: "probe", sentAt: time.Now(), bound: h.cfg.resolveBound()}
+			mc.m.register(o)
+			ops = append(ops, o)
+			records = append(records, rec)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	results := h.c.ProduceSync(ctx, records)
+	ok := true
+	for i, res := range results {
+		mc.m.complete(ops[i], res.Record, res.Err)
+		if res.Err != nil {
+			ok = false
+		}
+	}
+	return ok
+}
+
+// eventually stops faults, heals the agents, and checks the client recovers:
+// every record resolves, every partition accepts produces again, and Close
+// returns. Then it ends the timeline.
+func eventually(mc *machine) {
+	log.Printf("eventually: stopping faults")
+	if cmd := os.Getenv("ANTITHESIS_STOP_FAULTS"); cmd != "" {
+		if out, err := exec.Command(cmd, "3600").CombinedOutput(); err != nil {
+			log.Printf("eventually: %s: %v: %s", cmd, err, out)
+		}
+	}
+	mc.ctl.heal()
+
+	deadline := time.Now().Add(3 * time.Minute)
+	recovered := false
+	for time.Now().Before(deadline) {
+		ready := 0
+		for _, s := range mc.seeds {
+			if agentAnswers(s) == nil {
+				ready++
+			}
+		}
+		if ready == len(mc.seeds) {
+			recovered = true
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	log.Printf("eventually: assertions start")
+	assert.Always(recovered, "agents serve again once faults stop", nil)
+	if !recovered {
+		log.Printf("eventually: ending the timeline")
+		os.Exit(0)
+	}
+
+	h := mc.client()
+	wait := time.Now().Add(h.cfg.resolveBound() + 30*time.Second)
+	for time.Now().Before(wait) {
+		if n, _ := mc.m.outstandingSummary(0); n == 0 {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	n, sample := mc.m.outstandingSummary(10)
+	assert.Always(n == 0, "every produce resolves once faults stop", map[string]any{"outstanding": n, "sample": sample})
+
+	served := false
+	for attempt := 0; attempt < 12 && !served; attempt++ {
+		served = produceEveryPartition(mc, h.cfg.resolveBound())
+		if !served {
+			time.Sleep(5 * time.Second)
+		}
+	}
+	assert.Always(served, "every partition accepts produces once faults stop", map[string]any{"client": h.gen, "config": h.cfg.String()})
+
+	closed := make(chan struct{})
+	go func() {
+		h.c.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		assert.Always(true, "the client closes once faults stop", nil)
+	case <-time.After(h.cfg.resolveBound()):
+		assert.Always(false, "the client closes once faults stop", map[string]any{"client": h.gen})
+	}
+	log.Printf("eventually: ending the timeline")
+	os.Exit(0)
+}

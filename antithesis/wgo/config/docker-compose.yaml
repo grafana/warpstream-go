@@ -1,0 +1,57 @@
+name: wgo-antithesis
+
+x-agent: &agent
+  platform: linux/amd64
+  image: wgo-antithesis-agent:latest
+  build:
+    context: ../../..
+    dockerfile: antithesis/wgo/agent/Dockerfile
+  volumes: [control:/control]
+
+x-agent-env: &agent-env
+  AGENTS: agent1,agent2,agent3,agent4
+  STORE_URL: http://driver:8080/store
+
+services:
+  agent1:
+    <<: *agent
+    container_name: wgo-agent1
+    hostname: agent1
+    environment:
+      <<: *agent-env
+      NODE_ID: "1"
+  agent2:
+    <<: *agent
+    container_name: wgo-agent2
+    hostname: agent2
+    environment:
+      <<: *agent-env
+      NODE_ID: "2"
+  agent3:
+    <<: *agent
+    container_name: wgo-agent3
+    hostname: agent3
+    environment:
+      <<: *agent-env
+      NODE_ID: "3"
+  agent4:
+    <<: *agent
+    container_name: wgo-agent4
+    hostname: agent4
+    environment:
+      <<: *agent-env
+      NODE_ID: "4"
+  driver:
+    container_name: wgo-driver
+    hostname: driver
+    platform: linux/amd64
+    image: wgo-antithesis-driver:latest
+    build:
+      context: ../../..
+      dockerfile: antithesis/wgo/driver/Dockerfile
+    environment:
+      AGENTS: agent1,agent2,agent3,agent4
+    volumes: [control:/control]
+
+volumes:
+  control:
