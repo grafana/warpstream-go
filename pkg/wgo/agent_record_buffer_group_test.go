@@ -207,7 +207,7 @@ func TestAgentBuffer_MultiAddNoOverflowSplitOversizedResetsLinger(t *testing.T) 
 				flushed := len(rec.snapshot())
 				assert.Equal(t, 1+boolToInt(tc.prefill), flushed)
 
-				// No stale timer fires for the work that was already flushed.
+				// No extra flush occurs after stopping the pending timer.
 				time.Sleep(2 * linger)
 				synctest.Wait()
 				assert.Len(t, rec.snapshot(), flushed)
@@ -245,8 +245,17 @@ func TestAgentBuffer_MultiAddNoOverflowSplitJoiningKeepsTheRunningTimer(t *testi
 		rec := &groupFlushRecorder{}
 		b := newGroupTestBuffer(8, linger, rec)
 		b.multiAddNoOverflowSplit(groupTestGroup(5))
+		timer, generation := func() (*time.Timer, uint64) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.nextProduceFlushTimer, b.nextProduceFlushTimerGeneration
+		}()
 		time.Sleep(linger / 2)
 		b.multiAddNoOverflowSplit(groupTestGroup(0, 1))
+		b.mu.Lock()
+		assert.Same(t, timer, b.nextProduceFlushTimer)
+		assert.Equal(t, generation, b.nextProduceFlushTimerGeneration)
+		b.mu.Unlock()
 		time.Sleep(linger/2 + time.Millisecond)
 		synctest.Wait()
 		// The first entry's linger bounds the whole pending batch.
