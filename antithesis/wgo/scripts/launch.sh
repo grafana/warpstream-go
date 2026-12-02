@@ -13,6 +13,7 @@ plugin_version="0.2.4"
 
 cd "$here/config"
 docker compose build
+docker compose down -v --remove-orphans >/dev/null 2>&1 || true
 snouty validate . --timeout 3m
 snouty launch \
   --launcher basic_test \

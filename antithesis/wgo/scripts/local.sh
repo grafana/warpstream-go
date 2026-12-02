@@ -32,6 +32,7 @@ for svc in driver agent1 agent2 agent3 agent4; do
 done
 docker compose cp driver:/coverage/driver "$out/gocover" >/dev/null 2>&1 || true
 docker compose ps -a > "$out/ps.txt"
+docker compose down -v --remove-orphans >/dev/null 2>&1 || true
 cat "$out/stats.txt" || true
 
 echo "assertions that would fail in a run:"
