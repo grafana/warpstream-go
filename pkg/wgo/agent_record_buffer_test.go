@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -184,7 +185,7 @@ func TestAgentBuffer_Add(t *testing.T) {
 			t.Run("linger timer triggers flush", func(t *testing.T) {
 				flush := newRecordingFlush()
 				m := newMetrics(prometheus.NewPedanticRegistry())
-				a := NewAgentBuffer[routedTopicPartitionRecords](1, 20*time.Millisecond, 1<<20, flush.Func(), m)
+				a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 1, 20*time.Millisecond, 1<<20, flush.Func(), m)
 				t.Cleanup(a.Close)
 
 				p, done := singleRouted(1, []*kgo.Record{makeRecord("t", 0, "v")})
@@ -198,7 +199,7 @@ func TestAgentBuffer_Add(t *testing.T) {
 				}
 				require.Equal(t, 1, flush.callCount())
 				assert.Equal(t, int32(1), flush.snapshot()[0].nodeID)
-				assert.Equal(t, float64(1), testutil.ToFloat64(m.lingerFlushesTotal))
+				assert.Equal(t, float64(1), totalBufferFlushes(m))
 			})
 
 			t.Run("batch full triggers immediate flush before linger", func(t *testing.T) {
@@ -206,7 +207,7 @@ func TestAgentBuffer_Add(t *testing.T) {
 				m := newMetrics(prometheus.NewPedanticRegistry())
 				// Cap admits one record's batch but not two, so the first add fits
 				// directly and the second overflows the pending batch.
-				a := NewAgentBuffer[routedTopicPartitionRecords](1, time.Hour, 150, flush.Func(), m)
+				a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 1, time.Hour, 150, flush.Func(), m)
 				t.Cleanup(a.Close)
 
 				p1, done1 := singleRouted(1, []*kgo.Record{makeRecord("t", 0, string(make([]byte, 50)))})
@@ -229,13 +230,13 @@ func TestAgentBuffer_Add(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Fatal("second done did not fire after Close")
 				}
-				assert.Equal(t, float64(2), testutil.ToFloat64(m.lingerFlushesTotal))
+				assert.Equal(t, float64(2), totalBufferFlushes(m))
 			})
 
 			t.Run("close flushes pending batch", func(t *testing.T) {
 				flush := newRecordingFlush()
 				m := newMetrics(prometheus.NewPedanticRegistry())
-				a := NewAgentBuffer[routedTopicPartitionRecords](7, time.Hour, 1<<20, flush.Func(), m)
+				a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 7, time.Hour, 1<<20, flush.Func(), m)
 
 				p, done := singleRouted(1, []*kgo.Record{makeRecord("t", 0, "v")})
 				adder.add(a, p)
@@ -250,7 +251,7 @@ func TestAgentBuffer_Add(t *testing.T) {
 					t.Fatal("done did not fire after Close")
 				}
 				require.Equal(t, 1, flush.callCount())
-				assert.Equal(t, float64(1), testutil.ToFloat64(m.lingerFlushesTotal))
+				assert.Equal(t, float64(1), totalBufferFlushes(m))
 			})
 
 			t.Run("done propagates flush error", func(t *testing.T) {
@@ -258,7 +259,7 @@ func TestAgentBuffer_Add(t *testing.T) {
 				boom := errors.New("boom")
 				flush.onFlush = func(int32, []*kgo.Record) error { return boom }
 				m := newMetrics(prometheus.NewPedanticRegistry())
-				a := NewAgentBuffer[routedTopicPartitionRecords](1, 10*time.Millisecond, 1<<20, flush.Func(), m)
+				a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 1, 10*time.Millisecond, 1<<20, flush.Func(), m)
 				t.Cleanup(a.Close)
 
 				p, done := singleRouted(1, []*kgo.Record{makeRecord("t", 0, "v")})
@@ -270,13 +271,13 @@ func TestAgentBuffer_Add(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Fatal("done did not fire")
 				}
-				assert.Equal(t, float64(1), testutil.ToFloat64(m.lingerFlushesTotal))
+				assert.Equal(t, float64(1), totalBufferFlushes(m))
 			})
 
 			t.Run("add after close fails fast", func(t *testing.T) {
 				flush := newRecordingFlush()
 				m := newMetrics(prometheus.NewPedanticRegistry())
-				a := NewAgentBuffer[routedTopicPartitionRecords](1, time.Hour, 1<<20, flush.Func(), m)
+				a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 1, time.Hour, 1<<20, flush.Func(), m)
 				a.Close()
 
 				p, done := singleRouted(1, []*kgo.Record{makeRecord("t", 0, "v")})
@@ -288,7 +289,7 @@ func TestAgentBuffer_Add(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Fatal("done did not fire after add on closed buffer")
 				}
-				assert.Equal(t, float64(0), testutil.ToFloat64(m.lingerFlushesTotal))
+				assert.Equal(t, float64(0), totalBufferFlushes(m))
 			})
 
 			// A single (topic, partition) item whose records together exceed
@@ -298,7 +299,7 @@ func TestAgentBuffer_Add(t *testing.T) {
 			t.Run("oversized item splits across flushes, done fires once", func(t *testing.T) {
 				const batchMaxBytes = 512
 				flush := newRecordingFlush()
-				a := NewAgentBuffer[routedTopicPartitionRecords](1, time.Hour, batchMaxBytes, flush.Func(), newMetrics(prometheus.NewPedanticRegistry()))
+				a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 1, time.Hour, batchMaxBytes, flush.Func(), newMetrics(prometheus.NewPedanticRegistry()))
 
 				records := make([]*kgo.Record, 5)
 				for i := range records {
@@ -375,7 +376,7 @@ func TestAgentBuffer_Add(t *testing.T) {
 						err:  fmt.Errorf("%w: %w", kgo.ErrRecordTimeout, kerr.NotLeaderForPartition),
 					}
 				}
-				a := NewAgentBuffer[routedTopicPartitionRecords](1, time.Hour, batchMaxBytes, flush, newMetrics(prometheus.NewPedanticRegistry()))
+				a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 1, time.Hour, batchMaxBytes, flush, newMetrics(prometheus.NewPedanticRegistry()))
 
 				caller1 := make(chan error, 1)
 				records := make([]*kgo.Record, 5)
@@ -435,7 +436,7 @@ func TestAgentBuffer_Add(t *testing.T) {
 					mu.Unlock()
 					return ProduceResult{}
 				}
-				a := NewAgentBuffer[routedTopicPartitionRecords](1, time.Hour, 1<<20, flush, newMetrics(prometheus.NewPedanticRegistry()))
+				a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 1, time.Hour, 1<<20, flush, newMetrics(prometheus.NewPedanticRegistry()))
 
 				p1, done1 := singleRouted(1, []*kgo.Record{makeRecord("t", 0, "a")})
 				adder.add(a, p1)
@@ -467,7 +468,7 @@ func TestAgentBuffer_MultiAdd(t *testing.T) {
 	t.Run("empty records: cb fires synchronously with nil", func(t *testing.T) {
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		a := NewAgentBuffer[routedTopicPartitionRecords](1, time.Hour, 1<<20, flush.Func(), m)
+		a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 1, time.Hour, 1<<20, flush.Func(), m)
 		t.Cleanup(a.Close)
 
 		done := make(chan error, 1)
@@ -480,7 +481,7 @@ func TestAgentBuffer_MultiAdd(t *testing.T) {
 			t.Fatal("cb did not fire for empty Add")
 		}
 		assert.Equal(t, 0, flush.callCount())
-		assert.Equal(t, float64(0), testutil.ToFloat64(m.lingerFlushesTotal))
+		assert.Equal(t, float64(0), totalBufferFlushes(m))
 	})
 }
 
@@ -554,7 +555,7 @@ func TestAgentBuffer_NextProduceWireBytes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// Use a never-firing linger and a large cap so Add never flushes,
 			// letting us read the running counter for the full batch.
-			a := NewAgentBuffer[routedTopicPartitionRecords](
+			a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary,
 				1,
 				time.Hour,
 				1<<30,
@@ -583,7 +584,7 @@ func TestAgentBuffer_NextProduceWireBytes(t *testing.T) {
 // carry stale bytes from the flushed one.
 func TestAgentBuffer_NextProduceWireBytes_AfterEarlyFlush(t *testing.T) {
 	flushed := make(chan []*kgo.Record, 1)
-	a := NewAgentBuffer[routedTopicPartitionRecords](
+	a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary,
 		1,
 		// Linger long enough that overflow is the only flush trigger we exercise.
 		time.Hour,
@@ -636,7 +637,7 @@ func TestAgentBuffer_Close(t *testing.T) {
 	t.Run("idempotent", func(t *testing.T) {
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		a := NewAgentBuffer[routedTopicPartitionRecords](1, time.Hour, 1<<20, flush.Func(), m)
+		a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 1, time.Hour, 1<<20, flush.Func(), m)
 
 		a.Close()
 		a.Close() // second call must not panic or hang
@@ -650,7 +651,7 @@ func TestAgentBuffer_Close(t *testing.T) {
 			return nil
 		}
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		a := NewAgentBuffer[routedTopicPartitionRecords](1, 10*time.Millisecond, 1<<20, flush.Func(), m)
+		a := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 1, 10*time.Millisecond, 1<<20, flush.Func(), m)
 
 		done := make(chan error, 1)
 		a.MultiAdd(routedToSharedDone(1, []*kgo.Record{makeRecord("t", 0, "v")}, func(err error) { done <- err }))
@@ -709,8 +710,8 @@ func TestAgentBuffer_FlushesInFlightHistogram(t *testing.T) {
 	}
 	reg := prometheus.NewPedanticRegistry()
 	m := newMetrics(reg)
-	a1 := NewAgentBuffer[routedTopicPartitionRecords](1, 10*time.Millisecond, 1<<20, flush.Func(), m)
-	a2 := NewAgentBuffer[routedTopicPartitionRecords](2, 10*time.Millisecond, 1<<20, flush.Func(), m)
+	a1 := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 1, 10*time.Millisecond, 1<<20, flush.Func(), m)
+	a2 := NewAgentBuffer[routedTopicPartitionRecords](bufferPrimary, 2, 10*time.Millisecond, 1<<20, flush.Func(), m)
 
 	count, sum := flushesInFlightSample(t, reg)
 	require.Zero(t, count)
@@ -741,4 +742,178 @@ func TestAgentBuffer_FlushesInFlightHistogram(t *testing.T) {
 	count, sum = flushesInFlightSample(t, reg)
 	assert.EqualValues(t, 2, count, "completions are not observed")
 	assert.Equal(t, float64(3), sum, "sample is unchanged after both flushes finish")
+}
+
+// totalBufferFlushes sums the flush counter over every buffer and reason.
+func totalBufferFlushes(m *metrics) float64 {
+	var total float64
+	for k := range bufferKindCount {
+		for r := range flushReasonCount {
+			total += testutil.ToFloat64(m.bufferFlushes[k][r])
+		}
+	}
+	return total
+}
+
+// flushObservation is what the two histograms recorded for one buffer and reason.
+type flushObservation struct {
+	count   uint64
+	bytes   float64
+	records float64
+}
+
+func observedFlushes(t *testing.T, m *metrics, kind bufferKind, reason flushReason) flushObservation {
+	t.Helper()
+	bytesCount, bytesSum := histogramCountSum(t, m.bufferFlushEstimatedBytes[kind][reason].(prometheus.Histogram))
+	recordsCount, recordsSum := histogramCountSum(t, m.bufferFlushRecords[kind][reason].(prometheus.Histogram))
+	// Both histograms observe each flush once, so their counts agree.
+	assert.Equal(t, bytesCount, recordsCount)
+	return flushObservation{count: bytesCount, bytes: bytesSum, records: recordsSum}
+}
+
+// assertBufferFlushes checks every buffer and reason series: those missing from
+// want must be zero in all three metrics, and every counter equals the
+// observation count of both histograms. A nil want therefore asserts no flush.
+func assertBufferFlushes(t *testing.T, m *metrics, want map[bufferKind]map[flushReason]flushObservation) {
+	t.Helper()
+	for k := range bufferKindCount {
+		for r := range flushReasonCount {
+			got := observedFlushes(t, m, k, r)
+			assert.Equal(t, float64(got.count), testutil.ToFloat64(m.bufferFlushes[k][r]), "%s/%s", bufferKindLabels[k], flushReasonLabels[r])
+			assert.Equal(t, want[k][r], got, "%s/%s", bufferKindLabels[k], flushReasonLabels[r])
+		}
+	}
+}
+
+func primaryFlushes(want map[flushReason]flushObservation) map[bufferKind]map[flushReason]flushObservation {
+	return map[bufferKind]map[flushReason]flushObservation{bufferPrimary: want}
+}
+
+// assertBufferFlushCounts is assertBufferFlushes for the flush counts alone:
+// want holds the expected count per reason for one buffer kind, and every other
+// series must be zero.
+func assertBufferFlushCounts(t *testing.T, m *metrics, kind bufferKind, want map[flushReason]uint64) {
+	t.Helper()
+	for k := range bufferKindCount {
+		for r := range flushReasonCount {
+			var expected uint64
+			if k == kind {
+				expected = want[r]
+			}
+			assert.Equal(t, expected, observedFlushes(t, m, k, r).count, "%s/%s", bufferKindLabels[k], flushReasonLabels[r])
+			assert.Equal(t, float64(expected), testutil.ToFloat64(m.bufferFlushes[k][r]), "%s/%s", bufferKindLabels[k], flushReasonLabels[r])
+		}
+	}
+}
+
+func TestAgentBuffer_FlushMetrics(t *testing.T) {
+	unit := float64(groupUnit())
+	tests := []struct {
+		name   string
+		budget int64 // in units
+		linger time.Duration
+		add    func(b *AgentBuffer[routedEncodedTopicPartitionRecords])
+		// beforeClose and afterClose are the expected metrics before and after Close.
+		beforeClose map[flushReason]flushObservation
+		afterClose  map[flushReason]flushObservation
+	}{
+		{
+			name: "linger timer fires", budget: 4, linger: 10 * time.Millisecond,
+			add: func(b *AgentBuffer[routedEncodedTopicPartitionRecords]) {
+				b.multiAddNoOverflowSplit(groupTestGroup(0))
+				time.Sleep(10 * time.Millisecond)
+			},
+			beforeClose: map[flushReason]flushObservation{flushReasonTimeBudgetExceeded: {1, unit, 1}},
+			afterClose:  map[flushReason]flushObservation{flushReasonTimeBudgetExceeded: {1, unit, 1}},
+		},
+		{
+			name: "Add flushes the pending items when the next item does not fit", budget: 2, linger: time.Hour,
+			add: func(b *AgentBuffer[routedEncodedTopicPartitionRecords]) {
+				for p := range int32(3) {
+					b.Add(groupTestItem("t", p, groupUnitValue, func(ProduceResult) {}))
+				}
+			},
+			beforeClose: map[flushReason]flushObservation{flushReasonSizeBudgetExceeded: {1, 2 * unit, 2}},
+			afterClose: map[flushReason]flushObservation{
+				flushReasonSizeBudgetExceeded: {1, 2 * unit, 2},
+				flushReasonBufferClosed:       {1, unit, 1},
+			},
+		},
+		{
+			// The pending items and the group are separate flushes with the same reason.
+			name: "oversized group behind pending items counts two flushes", budget: 2, linger: time.Hour,
+			add: func(b *AgentBuffer[routedEncodedTopicPartitionRecords]) {
+				b.multiAddNoOverflowSplit(groupTestGroup(5))
+				b.multiAddNoOverflowSplit(groupTestGroup(0, 1, 2))
+			},
+			beforeClose: map[flushReason]flushObservation{flushReasonSizeBudgetExceeded: {2, 4 * unit, 4}},
+			afterClose:  map[flushReason]flushObservation{flushReasonSizeBudgetExceeded: {2, 4 * unit, 4}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newMetrics(prometheus.NewRegistry())
+				b := NewAgentBuffer[routedEncodedTopicPartitionRecords](bufferPrimary, 1, tc.linger, int32(tc.budget*groupUnit()), (&groupFlushRecorder{}).flush, m)
+				tc.add(b)
+				synctest.Wait()
+				assertBufferFlushes(t, m, primaryFlushes(tc.beforeClose))
+
+				b.Close()
+				synctest.Wait()
+				assertBufferFlushes(t, m, primaryFlushes(tc.afterClose))
+			})
+		})
+	}
+}
+
+func TestAgentBuffer_FlushMetricsIgnoreEmptyFlushes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMetrics(prometheus.NewRegistry())
+		rec := &groupFlushRecorder{}
+		b := NewAgentBuffer[routedEncodedTopicPartitionRecords](bufferPrimary, 1, 10*time.Millisecond, int32(4*groupUnit()), rec.flush, m)
+		b.multiAddNoOverflowSplit(nil)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		b.Close()
+		b.Close()
+		// A rejected admission after Close carries no flush either.
+		b.multiAddNoOverflowSplit(groupTestGroup(0))
+		synctest.Wait()
+		assert.Empty(t, rec.snapshot())
+		assertBufferFlushes(t, m, nil)
+		assert.Zero(t, totalBufferFlushes(m))
+	})
+}
+
+// The histograms count every record in an encoded entry and the admission
+// estimate of each entry, not the entry count or the merged encoding.
+func TestAgentBuffer_FlushMetricsCountRecordsAndAdmissionEstimates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMetrics(prometheus.NewRegistry())
+		rec := &groupFlushRecorder{}
+		b := NewAgentBuffer[routedEncodedTopicPartitionRecords](bufferHedge, 1, time.Hour, 1<<20, rec.flush, m)
+
+		entry := func(n int, ts ...int64) promised[routedEncodedTopicPartitionRecords] {
+			records := make([]*kgo.Record, len(ts))
+			for i, t := range ts {
+				records[i] = &kgo.Record{Value: make([]byte, n), Timestamp: time.UnixMilli(t)}
+			}
+			part := newEncodedTopicPartitionRecords("t", 0, records)
+			return promised[routedEncodedTopicPartitionRecords]{item: routedEncodedTopicPartitionRecords{encodedTopicPartitionRecords: part, nodeID: 1}, done: func(ProduceResult) {}}
+		}
+		// Same partition, far apart in time: the flush merges them into one wire
+		// entry whose encoding differs from the sum of the two standalone estimates.
+		first, second := entry(40, 1000, 1001, 1002), entry(60, 900_000, 900_001)
+		want := float64(first.item.uncompressedWireBytes() + second.item.uncompressedWireBytes())
+		b.multiAddNoOverflowSplit([]promised[routedEncodedTopicPartitionRecords]{first, second})
+		b.Close()
+		synctest.Wait()
+
+		// The two entries are merged into one wire entry.
+		assert.Equal(t, [][]int32{{0}}, rec.snapshot())
+		assertBufferFlushes(t, m, map[bufferKind]map[flushReason]flushObservation{
+			bufferHedge: {flushReasonBufferClosed: {1, want, 5}},
+		})
+	})
 }

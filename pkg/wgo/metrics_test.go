@@ -9,6 +9,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -453,4 +454,49 @@ func TestNewMetrics_RoutingCounters(t *testing.T) {
 		warpstream_routing_misses_total{reason="partition_out_of_range"} 1
 		warpstream_routing_misses_total{reason="unknown_topic"} 0
 	`), "warpstream_partition_routes_total", "warpstream_routing_misses_total"))
+}
+
+func TestNewMetrics_BufferFlushSeries(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	newMetrics(reg)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	byName := map[string]*dto.MetricFamily{}
+	for _, f := range families {
+		byName[f.GetName()] = f
+	}
+
+	assert.NotContains(t, byName, "warpstream_linger_flushes_total")
+
+	for name, typ := range map[string]dto.MetricType{
+		"warpstream_produce_buffer_flushes_total":         dto.MetricType_COUNTER,
+		"warpstream_produce_buffer_flush_estimated_bytes": dto.MetricType_HISTOGRAM,
+		"warpstream_produce_buffer_flush_records":         dto.MetricType_HISTOGRAM,
+	} {
+		f, ok := byName[name]
+		require.True(t, ok, name)
+		assert.Equal(t, typ, f.GetType(), name)
+		// Every buffer and reason series exists before the first flush.
+		got := map[[2]string]bool{}
+		for _, metric := range f.GetMetric() {
+			require.Len(t, metric.GetLabel(), 2, name)
+			labels := map[string]string{}
+			for _, l := range metric.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			got[[2]string{labels["buffer"], labels["reason"]}] = true
+		}
+		assert.Len(t, got, int(bufferKindCount)*int(flushReasonCount), name)
+		for _, buffer := range bufferKindLabels {
+			for _, reason := range flushReasonLabels {
+				assert.True(t, got[[2]string{buffer, reason}], "%s %s/%s", name, buffer, reason)
+			}
+		}
+	}
+
+	f, ok := byName["warpstream_produce_buffer_max_bytes"]
+	require.True(t, ok)
+	assert.Equal(t, dto.MetricType_GAUGE, f.GetType())
+	require.Len(t, f.GetMetric(), 1)
+	assert.Empty(t, f.GetMetric()[0].GetLabel())
 }

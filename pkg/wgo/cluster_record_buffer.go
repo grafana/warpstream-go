@@ -45,6 +45,7 @@ import (
 // backpressure must cap its own outstanding produces rather than rely on
 // the buffer to reject work.
 type ClusterBuffer[W routedBatch[W]] struct {
+	kind          bufferKind
 	linger        time.Duration
 	batchMaxBytes int32
 	flush         AgentFlushFunc[W]
@@ -66,10 +67,11 @@ type ClusterBuffer[W routedBatch[W]] struct {
 }
 
 // NewClusterBuffer returns a buffer that lazily spawns one AgentBuffer per
-// nodeID seen via Add, all sharing flush. It registers the buffered-producer
-// gauges on reg.
-func NewClusterBuffer[W routedBatch[W]](linger time.Duration, batchMaxBytes int32, flush AgentFlushFunc[W], m *metrics, reg prometheus.Registerer) *ClusterBuffer[W] {
+// nodeID seen via Add, all sharing flush. kind labels the flush metrics of every
+// AgentBuffer it creates. It registers the buffered-producer gauges on reg.
+func NewClusterBuffer[W routedBatch[W]](kind bufferKind, linger time.Duration, batchMaxBytes int32, flush AgentFlushFunc[W], m *metrics, reg prometheus.Registerer) *ClusterBuffer[W] {
 	c := &ClusterBuffer[W]{
+		kind:          kind,
 		linger:        linger,
 		batchMaxBytes: batchMaxBytes,
 		flush:         flush,
@@ -303,7 +305,7 @@ func (c *ClusterBuffer[W]) agentBufferFor(nodeID int32) (*AgentBuffer[W], error)
 	if a, ok := c.agentBuffers[nodeID]; ok {
 		return a, nil
 	}
-	a = NewAgentBuffer[W](nodeID, c.linger, c.batchMaxBytes, c.flush, c.metrics)
+	a = NewAgentBuffer[W](c.kind, nodeID, c.linger, c.batchMaxBytes, c.flush, c.metrics)
 	c.agentBuffers[nodeID] = a
 	return a, nil
 }

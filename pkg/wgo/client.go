@@ -125,6 +125,7 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 	}
 
 	m := newMetrics(reg)
+	m.bufferMaxBytes.Set(float64(cfg.BatchMaxBytes))
 	pool := NewAgentPool(kgoClient)
 	_, dropped, err := pool.refresh(context.Background())
 	if err != nil {
@@ -169,7 +170,7 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 	// The cluster buffer's AgentFlushFunc is the Hedger, wrapped only to
 	// bound each flush by WriteTimeout. Hedger.ProduceSync still takes a
 	// nodeID so it composes directly with the buffer.
-	c.buffer = NewClusterBuffer[routedTopicPartitionRecords](cfg.Linger, cfg.BatchMaxBytes, c.flushBatch, m, reg)
+	c.buffer = NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, cfg.Linger, cfg.BatchMaxBytes, c.flushBatch, m, reg)
 	c.startBackgroundRefresh()
 	return c, nil
 }

@@ -48,6 +48,7 @@ type AgentFlushFunc[W routedBatch[W]] func(ctx context.Context, nodeID int32, wi
 //     pressure) is enforced by the caller upstream.
 type AgentBuffer[W routedBatch[W]] struct {
 	nodeID        int32
+	kind          bufferKind
 	linger        time.Duration
 	batchMaxBytes int32
 	flush         AgentFlushFunc[W]
@@ -65,12 +66,13 @@ type AgentBuffer[W routedBatch[W]] struct {
 	cancelFlushCtx context.CancelFunc
 }
 
-// NewAgentBuffer returns a buffer for items destined to nodeID. flush runs in a
-// background goroutine when a batch is ready.
-func NewAgentBuffer[W routedBatch[W]](nodeID int32, linger time.Duration, batchMaxBytes int32, flush AgentFlushFunc[W], m *metrics) *AgentBuffer[W] {
+// NewAgentBuffer returns a buffer for items destined to nodeID. kind labels its
+// flush metrics. flush runs in a background goroutine when a batch is ready.
+func NewAgentBuffer[W routedBatch[W]](kind bufferKind, nodeID int32, linger time.Duration, batchMaxBytes int32, flush AgentFlushFunc[W], m *metrics) *AgentBuffer[W] {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &AgentBuffer[W]{
 		nodeID:         nodeID,
+		kind:           kind,
 		linger:         linger,
 		batchMaxBytes:  batchMaxBytes,
 		flush:          flush,
@@ -172,7 +174,7 @@ func (a *AgentBuffer[W]) multiAddNoOverflowSplit(items []promised[W]) {
 	}
 
 	if a.nextProduceRecords > 0 && a.nextProduceWireBytes+groupBytes > int64(a.batchMaxBytes) {
-		a.startFlushLocked()
+		a.startFlushLocked(flushReasonSizeBudgetExceeded)
 	}
 
 	// No per-entry overflow check: it would split a group larger than the budget.
@@ -181,7 +183,7 @@ func (a *AgentBuffer[W]) multiAddNoOverflowSplit(items []promised[W]) {
 	a.nextProduceWireBytes += groupBytes
 
 	if groupBytes > int64(a.batchMaxBytes) {
-		a.startFlushLocked()
+		a.startFlushLocked(flushReasonSizeBudgetExceeded)
 	} else {
 		a.maybeStartNextFlushTimerLocked()
 	}
@@ -205,7 +207,7 @@ func (a *AgentBuffer[W]) addToNextProduceLocked(p promised[W]) {
 	// is not a hard bound on the merged encoding.
 	addBytes := p.item.uncompressedWireBytes()
 	if a.nextProduceRecords > 0 && a.nextProduceWireBytes+addBytes > int64(a.batchMaxBytes) {
-		a.startFlushLocked()
+		a.startFlushLocked(flushReasonSizeBudgetExceeded)
 	}
 	a.nextProduceItems = append(a.nextProduceItems, p)
 	a.nextProduceRecords += p.item.recordCount()
@@ -221,7 +223,7 @@ func (a *AgentBuffer[W]) Close() {
 		return
 	}
 	a.closed = true
-	a.startFlushLocked()
+	a.startFlushLocked(flushReasonBufferClosed)
 	a.mu.Unlock()
 
 	a.flushWG.Wait()
@@ -232,13 +234,13 @@ func (a *AgentBuffer[W]) Close() {
 func (a *AgentBuffer[W]) timerFlush() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.startFlushLocked()
+	a.startFlushLocked(flushReasonTimeBudgetExceeded)
 }
 
 // startFlushLocked dispatches the pending produce to flush in a goroutine and
 // resets buffer state so the next produce can accumulate immediately. No-op
 // if nothing is pending. Caller must hold a.mu.
-func (a *AgentBuffer[W]) startFlushLocked() {
+func (a *AgentBuffer[W]) startFlushLocked(reason flushReason) {
 	if a.nextProduceRecords == 0 {
 		return
 	}
@@ -251,6 +253,7 @@ func (a *AgentBuffer[W]) startFlushLocked() {
 		a.nextProduceFlushTimer = nil
 	}
 	entries := a.nextProduceItems
+	records, estimatedBytes := a.nextProduceRecords, a.nextProduceWireBytes
 	a.nextProduceItems = nil
 	a.nextProduceRecords = 0
 	a.nextProduceWireBytes = 0
@@ -267,7 +270,7 @@ func (a *AgentBuffer[W]) startFlushLocked() {
 		defer a.flushWG.Done()
 		defer a.metrics.flushesInFlightCount.Add(-1)
 		a.metrics.flushesInFlight.Observe(float64(inFlight))
-		a.metrics.lingerFlushesTotal.Inc()
+		a.metrics.observeBufferFlush(a.kind, reason, estimatedBytes, records)
 		res := a.flush(a.flushCtx, a.nodeID, wire)
 		for _, e := range entries {
 			e.done(res)

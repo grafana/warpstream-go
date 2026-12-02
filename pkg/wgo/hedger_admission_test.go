@@ -468,6 +468,10 @@ func TestHedger_ProduceSyncMetricsAfterOversizedGroupFallback(t *testing.T) {
 		assert.Equal(t, 1.0, testutil.ToFloat64(m.hedgeWinsTotal))
 		// The oversized group must stay together in one hedge request.
 		assert.Equal(t, 1.0, testutil.ToFloat64(m.produceRequestsHedgeTotal))
+		// The group is flushed at once under the hedge buffer, not the primary one.
+		assertBufferFlushes(t, m, map[bufferKind]map[flushReason]flushObservation{
+			bufferHedge: {flushReasonSizeBudgetExceeded: {1, float64(2 * hedgeSplitTestEstimate(300)), 2}},
+		})
 		fc, _ := histogramCountSum(t, m.produceRequestsAttemptsFailure.(prometheus.Histogram))
 		assert.Equal(t, uint64(0), fc)
 		assert.Equal(t, 1.0, testutil.ToFloat64(m.hedgeTriggers[hedgeTriggerPrimaryFailure]))

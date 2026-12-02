@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -98,7 +99,7 @@ func TestClusterBuffer_Add(t *testing.T) {
 			t.Run("routes through and flushes via linger", func(t *testing.T) {
 				flush := newRecordingFlush()
 				m := newMetrics(prometheus.NewPedanticRegistry())
-				c := NewClusterBuffer[routedTopicPartitionRecords](20*time.Millisecond, 1<<20, flush.Func(), m, nil)
+				c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, 20*time.Millisecond, 1<<20, flush.Func(), m, nil)
 				t.Cleanup(c.Close)
 
 				p, done := singleRouted(1, []*kgo.Record{makeRecord("t", 0, "v")})
@@ -119,7 +120,7 @@ func TestClusterBuffer_Add(t *testing.T) {
 			t.Run("non-cancelable ctx: cancelling the parent does not detach", func(t *testing.T) {
 				flush := newRecordingFlush()
 				m := newMetrics(prometheus.NewPedanticRegistry())
-				c := NewClusterBuffer[routedTopicPartitionRecords](20*time.Millisecond, 1<<20, flush.Func(), m, nil)
+				c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, 20*time.Millisecond, 1<<20, flush.Func(), m, nil)
 				t.Cleanup(c.Close)
 
 				// A non-cancelable ctx (Done() == nil) whose cancelable parent is then
@@ -146,7 +147,7 @@ func TestClusterBuffer_Add(t *testing.T) {
 			t.Run("add after close fails fast", func(t *testing.T) {
 				flush := newRecordingFlush()
 				m := newMetrics(prometheus.NewPedanticRegistry())
-				c := NewClusterBuffer[routedTopicPartitionRecords](time.Hour, 1<<20, flush.Func(), m, nil)
+				c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, time.Hour, 1<<20, flush.Func(), m, nil)
 				c.Close()
 
 				p, done := singleRouted(1, []*kgo.Record{makeRecord("t", 0, "v")})
@@ -165,7 +166,7 @@ func TestClusterBuffer_Add(t *testing.T) {
 			t.Run("pre-canceled ctx fails without dispatching a flush", func(t *testing.T) {
 				flush := newRecordingFlush()
 				m := newMetrics(prometheus.NewPedanticRegistry())
-				c := NewClusterBuffer[routedTopicPartitionRecords](time.Hour, 1<<20, flush.Func(), m, nil)
+				c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, time.Hour, 1<<20, flush.Func(), m, nil)
 				t.Cleanup(c.Close)
 
 				ctx, cancel := context.WithCancel(context.Background())
@@ -196,7 +197,7 @@ func TestClusterBuffer_Add(t *testing.T) {
 				}
 				m := newMetrics(prometheus.NewPedanticRegistry())
 				reg := prometheus.NewPedanticRegistry()
-				c := NewClusterBuffer[routedTopicPartitionRecords](10*time.Millisecond, 1<<20, flush.Func(), m, reg)
+				c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, 10*time.Millisecond, 1<<20, flush.Func(), m, reg)
 				t.Cleanup(c.Close)
 
 				ctx, cancel := context.WithCancel(context.Background())
@@ -244,7 +245,7 @@ func TestClusterBuffer_Add(t *testing.T) {
 			t.Run("ctx canceled after success is a no-op", func(t *testing.T) {
 				flush := newRecordingFlush()
 				m := newMetrics(prometheus.NewPedanticRegistry())
-				c := NewClusterBuffer[routedTopicPartitionRecords](10*time.Millisecond, 1<<20, flush.Func(), m, nil)
+				c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, 10*time.Millisecond, 1<<20, flush.Func(), m, nil)
 				t.Cleanup(c.Close)
 
 				ctx, cancel := context.WithCancel(context.Background())
@@ -288,7 +289,7 @@ func TestClusterBuffer_MultiAdd(t *testing.T) {
 		}
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterBuffer[routedTopicPartitionRecords](20*time.Millisecond, 1<<20, flush.Func(), m, nil)
+		c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, 20*time.Millisecond, 1<<20, flush.Func(), m, nil)
 		t.Cleanup(c.Close)
 
 		done := make(chan error, 1)
@@ -321,7 +322,7 @@ func TestClusterBuffer_MultiAdd(t *testing.T) {
 		}
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterBuffer[routedTopicPartitionRecords](20*time.Millisecond, 1<<20, flush.Func(), m, nil)
+		c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, 20*time.Millisecond, 1<<20, flush.Func(), m, nil)
 		t.Cleanup(c.Close)
 
 		done := make(chan error, 1)
@@ -354,7 +355,7 @@ func TestClusterBuffer_MultiAdd(t *testing.T) {
 		}
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterBuffer[routedTopicPartitionRecords](10*time.Millisecond, 1<<20, flush.Func(), m, nil)
+		c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, 10*time.Millisecond, 1<<20, flush.Func(), m, nil)
 		t.Cleanup(c.Close)
 
 		var fires atomic.Int32
@@ -398,7 +399,7 @@ func TestClusterBuffer_MultiAdd(t *testing.T) {
 			return nil
 		}
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterBuffer[routedTopicPartitionRecords](10*time.Millisecond, 1<<20, flush.Func(), m, nil)
+		c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, 10*time.Millisecond, 1<<20, flush.Func(), m, nil)
 		t.Cleanup(c.Close)
 
 		done := make(chan error, 1)
@@ -420,7 +421,7 @@ func TestClusterBuffer_MultiAdd(t *testing.T) {
 	t.Run("empty records: done fires synchronously with nil", func(t *testing.T) {
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterBuffer[routedTopicPartitionRecords](time.Hour, 1<<20, flush.Func(), m, nil)
+		c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, time.Hour, 1<<20, flush.Func(), m, nil)
 		t.Cleanup(c.Close)
 
 		done := make(chan error, 1)
@@ -452,7 +453,7 @@ func TestClusterBuffer_MultiAdd(t *testing.T) {
 			return nil
 		}
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterBuffer[routedTopicPartitionRecords](10*time.Millisecond, 1<<20, flush.Func(), m, nil)
+		c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, 10*time.Millisecond, 1<<20, flush.Func(), m, nil)
 		t.Cleanup(c.Close)
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -506,7 +507,7 @@ func TestClusterBuffer_Close(t *testing.T) {
 	t.Run("idempotent", func(t *testing.T) {
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterBuffer[routedTopicPartitionRecords](time.Hour, 1<<20, flush.Func(), m, nil)
+		c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, time.Hour, 1<<20, flush.Func(), m, nil)
 
 		c.Close()
 		c.Close() // must not panic or hang
@@ -521,7 +522,7 @@ func TestClusterBuffer_Close(t *testing.T) {
 		}
 		flush := newRecordingFlush()
 		m := newMetrics(prometheus.NewPedanticRegistry())
-		c := NewClusterBuffer[routedTopicPartitionRecords](time.Hour, 1<<20, flush.Func(), m, nil)
+		c := NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, time.Hour, 1<<20, flush.Func(), m, nil)
 
 		done := make(chan error, 1)
 		const valueA, valueB = "a", "b"
@@ -546,4 +547,22 @@ func TestClusterBuffer_Close(t *testing.T) {
 		assert.Equal(t, int64(0), c.BufferedBytes())
 		assert.Equal(t, int64(0), c.BufferedRecords())
 	})
+}
+
+func TestClusterBuffer_FlushMetricsUseBufferKind(t *testing.T) {
+	for _, kind := range []bufferKind{bufferPrimary, bufferHedge} {
+		t.Run(bufferKindLabels[kind], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newMetrics(prometheus.NewRegistry())
+				rec := &groupFlushRecorder{}
+				c := NewClusterBuffer[routedEncodedTopicPartitionRecords](kind, time.Hour, int32(4*groupUnit()), rec.flush, m, prometheus.NewRegistry())
+				c.Add(context.Background(), promised[routedEncodedTopicPartitionRecords]{item: groupTestItem("t", 0, groupUnitValue, nil).item, done: func(ProduceResult) {}})
+				c.Close()
+				synctest.Wait()
+				assertBufferFlushes(t, m, map[bufferKind]map[flushReason]flushObservation{
+					kind: {flushReasonBufferClosed: {1, float64(groupUnit()), 1}},
+				})
+			})
+		})
+	}
 }

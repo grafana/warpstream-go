@@ -13,7 +13,7 @@ import (
 )
 
 func newGroupTestCluster(budgetUnits int64, linger time.Duration, rec *groupFlushRecorder) *ClusterBuffer[routedEncodedTopicPartitionRecords] {
-	return NewClusterBuffer[routedEncodedTopicPartitionRecords](linger, int32(budgetUnits*groupUnit()), rec.flush, newMetrics(prometheus.NewRegistry()), nil)
+	return NewClusterBuffer[routedEncodedTopicPartitionRecords](bufferPrimary, linger, int32(budgetUnits*groupUnit()), rec.flush, newMetrics(prometheus.NewRegistry()), nil)
 }
 
 func TestClusterBuffer_MultiAddNoOverflowSplit(t *testing.T) {
@@ -91,7 +91,7 @@ func TestClusterBuffer_MultiAddNoOverflowSplit(t *testing.T) {
 				mu    sync.Mutex
 				calls [][]int32
 			)
-			c := NewClusterBuffer[routedEncodedTopicPartitionRecords](time.Millisecond, int32(2*groupUnit()), func(_ context.Context, _ int32, wire []routedEncodedTopicPartitionRecords) ProduceResult {
+			c := NewClusterBuffer[routedEncodedTopicPartitionRecords](bufferPrimary, time.Millisecond, int32(2*groupUnit()), func(_ context.Context, _ int32, wire []routedEncodedTopicPartitionRecords) ProduceResult {
 				<-release
 				mu.Lock()
 				defer mu.Unlock()
@@ -141,7 +141,7 @@ func TestClusterBuffer_MultiAddNoOverflowSplitRacesClose(t *testing.T) {
 	for iter := range 100 {
 		rec := &markerFlushRecorder{}
 		out := newOutcomeLog()
-		c := NewClusterBuffer[routedEncodedTopicPartitionRecords](time.Millisecond, int32((2*entries+1)*groupUnit()), rec.flush, newMetrics(prometheus.NewRegistry()), nil)
+		c := NewClusterBuffer[routedEncodedTopicPartitionRecords](bufferPrimary, time.Millisecond, int32((2*entries+1)*groupUnit()), rec.flush, newMetrics(prometheus.NewRegistry()), nil)
 		// A cancellable context exercises the per-entry cancel wrapper too. It is
 		// canceled only after everything drained, so it cannot decide an outcome.
 		ctx, cancel := context.WithCancel(context.Background())
