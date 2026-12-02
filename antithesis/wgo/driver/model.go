@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,8 +48,12 @@ type op struct {
 	preCanceled bool
 	// returnedAt is when the Produce call returned; zero until then.
 	returnedAt time.Time
+	// copies is how many times the record appears in its ProduceSync call.
+	// Each copy is encoded and sent.
+	copies int
 
 	stored     int
+	storedBy   map[int32]int
 	storedTS   []int64
 	buffered   int
 	unbuffered int
@@ -142,6 +147,14 @@ func (m *model) store(agent int32, recs []proto.StoredRecord) {
 		}
 		if o != nil {
 			o.stored++
+			if o.storedBy == nil {
+				o.storedBy = map[int32]int{}
+			}
+			o.storedBy[agent]++
+			maxAgents, copies := o.client.cfg.maxHedgeAgents, max(1, o.copies)
+			assert.Always(o.stored <= copies*maxAgents && o.storedBy[agent] <= copies, "a record is sent to at most MaxHedgeAgents agents, each once", map[string]any{
+				"id": v.ID, "agent": agent, "stored": o.stored, "stored_by": o.storedBy, "max_hedge_agents": maxAgents, "kind": o.kind, "copies": copies,
+			})
 			if len(o.storedTS) < 8 {
 				o.storedTS = append(o.storedTS, r.TimestampMs)
 			}
@@ -187,6 +200,10 @@ func isSizeRejection(err error) bool {
 
 func isNoAgentRejection(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "no agent assigned")
+}
+
+func isClosedRejection(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "record buffer is closed")
 }
 
 // complete checks and records the outcome a promise or ProduceSync result
@@ -252,8 +269,13 @@ func (m *model) complete(o *op, rec *kgo.Record, err error) {
 	} else {
 		assert.Always(!sizeRejected, "a record within BatchMaxBytes is not rejected as too large", details)
 	}
-	preDispatch := sizeRejected || isNoAgentRejection(err) || (o.preCanceled && errors.Is(err, context.Canceled))
+	preDispatch := sizeRejected || isNoAgentRejection(err) || isClosedRejection(err) || (o.preCanceled && errors.Is(err, context.Canceled))
+	if (sizeRejected || isNoAgentRejection(err)) && o.spec.TimestampMs == 0 {
+		assert.Always(rec.Timestamp.IsZero(), "a record rejected before routing keeps its unset timestamp", details)
+	}
 	switch {
+	case isClosedRejection(err):
+		assert.Sometimes(true, "a record is rejected because the client closed", details)
 	case sizeRejected:
 		assert.Sometimes(true, "a record is rejected as too large", nil)
 	case isNoAgentRejection(err):
@@ -326,6 +348,12 @@ func (m *model) outstandingSummary(n int) (int, []map[string]any) {
 		})
 	}
 	return len(m.outstanding), out
+}
+
+func (m *model) stats() string {
+	n, _ := m.outstandingSummary(0)
+	return fmt.Sprintf("outstanding=%d acked=%d failed=%d rejected=%d stored=%d duplicates=%d failed_but_stored=%d",
+		n, m.acked.Load(), m.failed.Load(), m.rejects.Load(), m.storedN.Load(), m.dupes.Load(), m.lateFail.Load())
 }
 
 func errString(err error) string {

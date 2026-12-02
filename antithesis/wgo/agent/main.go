@@ -295,6 +295,10 @@ func (a *agent) produce(req *kmsg.ProduceRequest) (kmsg.Response, bool) {
 	c := a.control()
 	b := a.behaviour(c)
 	resp := req.ResponseKind().(*kmsg.ProduceResponse)
+	// A partition the client won't see succeed (an error, an omission, or a
+	// dropped connection) is stored only when the behaviour says so, so a
+	// client that treats one as acknowledged is caught.
+	closeConn := chance(b.ClosePct)
 
 	var outcomes []*partitionOutcome
 	for _, rt := range req.Topics {
@@ -326,6 +330,9 @@ func (a *agent) produce(req *kmsg.ProduceRequest) (kmsg.Response, bool) {
 				o.store = b.StoreOnError
 			}
 			o.omit = chance(b.OmitPct)
+			if o.omit || closeConn {
+				o.store = o.store && b.StoreOnError
+			}
 		}
 	}
 
@@ -357,7 +364,7 @@ func (a *agent) produce(req *kmsg.ProduceRequest) (kmsg.Response, bool) {
 	if !sleepFirst {
 		time.Sleep(latency)
 	}
-	if chance(b.ClosePct) {
+	if closeConn {
 		return nil, true
 	}
 

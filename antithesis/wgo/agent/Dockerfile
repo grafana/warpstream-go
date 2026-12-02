@@ -26,7 +26,7 @@ RUN mkdir -p /symbols && cd antithesis/wgo && \
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq procps && \
-    rm -rf /var/lib/apt/lists/* && mkdir -p /control /coverage/driver /coverage/agent1 /coverage/agent2 /coverage/agent3 /coverage/agent4
+    rm -rf /var/lib/apt/lists/* && mkdir -p /control /coverage
 COPY --from=build /out/agent /usr/local/bin/agent
 COPY --from=build /symbols /symbols
 CMD ["/usr/local/bin/agent"]

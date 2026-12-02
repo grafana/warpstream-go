@@ -15,6 +15,10 @@ import (
 
 const maxSyncInFlight = 8
 
+// produceReturnBound bounds a Produce call, which only routes and buffers. It
+// is far above the time that takes, to absorb thread pauses and CPU modulation.
+const produceReturnBound = 3 * time.Second
+
 // machine is the hegel state machine. Its fields outlive one test case: the
 // whole timeline is one unbounded test case.
 type machine struct {
@@ -78,7 +82,11 @@ func (mc *machine) RuleProduce(tc hegel.TestCase) {
 		o.sentAt = time.Now()
 		mc.m.register(o)
 		h.c.Produce(ctx, o.rec, func(r *kgo.Record, err error) { mc.m.complete(o, r, err) })
+		took := time.Since(o.sentAt)
 		mc.m.markReturned(o)
+		assert.Always(took < produceReturnBound, "Produce returns without waiting on the network", map[string]any{
+			"id": o.spec.ID, "client": h.gen, "took_ms": took.Milliseconds(),
+		})
 	}
 }
 
@@ -97,7 +105,9 @@ func (mc *machine) RuleProduceSync(tc hegel.TestCase) {
 	// A repeated pointer shares one outcome. Hooks would inject their header
 	// twice into it, so only clients without hooks get one.
 	if !h.cfg.hooks && hegel.Draw(tc, hegel.WeightedBooleans(0.1)) {
-		ops = append(ops, ops[hegel.Draw(tc, hegel.Integers(0, n-1))])
+		dup := ops[hegel.Draw(tc, hegel.Integers(0, n-1))]
+		dup.copies = 2
+		ops = append(ops, dup)
 	}
 	ctx, mode := drawCtx(tc)
 	records := make([]*kgo.Record, len(ops))
@@ -300,7 +310,7 @@ func (mc *machine) closeClient(h *clientHandle) {
 
 // RuleEventually rarely ends the timeline with the eventually checks.
 func (mc *machine) RuleEventually(tc hegel.TestCase) {
-	if mc.eventuallyDisabled || !hegel.Draw(tc, hegel.WeightedBooleans(0.002)) {
+	if mc.eventuallyDisabled || !hegel.Draw(tc, hegel.WeightedBooleans(0.001)) {
 		return
 	}
 	mc.runEventually()

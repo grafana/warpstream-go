@@ -11,20 +11,20 @@ x-agent-coverage: &agent-coverage
 services:
   agent1:
     <<: *agent-coverage
-    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/agent1/sdk.jsonl}
-    volumes: [control:/control, coverage:/coverage]
+    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/sdk-agent1.jsonl}
+    volumes: [control:/control, {type: volume, source: coverage, target: /coverage, volume: {nocopy: true}}]
   agent2:
     <<: *agent-coverage
-    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/agent2/sdk.jsonl}
-    volumes: [control:/control, coverage:/coverage]
+    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/sdk-agent2.jsonl}
+    volumes: [control:/control, {type: volume, source: coverage, target: /coverage, volume: {nocopy: true}}]
   agent3:
     <<: *agent-coverage
-    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/agent3/sdk.jsonl}
-    volumes: [control:/control, coverage:/coverage]
+    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/sdk-agent3.jsonl}
+    volumes: [control:/control, {type: volume, source: coverage, target: /coverage, volume: {nocopy: true}}]
   agent4:
     <<: *agent-coverage
-    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/agent4/sdk.jsonl}
-    volumes: [control:/control, coverage:/coverage]
+    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/sdk-agent4.jsonl}
+    volumes: [control:/control, {type: volume, source: coverage, target: /coverage, volume: {nocopy: true}}]
   driver:
     image: wgo-antithesis-driver:coverage
     build:
@@ -32,11 +32,11 @@ services:
       dockerfile: antithesis/wgo/driver/Dockerfile
       args: {COVERAGE: "1"}
     environment:
-      ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/driver/sdk.jsonl
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/sdk-driver.jsonl
       GOCOVERDIR: /coverage/driver
       DRIVER_EVENTUALLY_DISABLED: ${DRIVER_EVENTUALLY_DISABLED:-1}
       DRIVER_EVENTUALLY_AFTER: ${DRIVER_EVENTUALLY_AFTER:-}
-    volumes: [control:/control, coverage:/coverage]
+    volumes: [control:/control, {type: volume, source: coverage, target: /coverage, volume: {nocopy: true}}]
 
 volumes:
   coverage:

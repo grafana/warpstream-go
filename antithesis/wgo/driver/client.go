@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -77,6 +78,17 @@ type clientHandle struct {
 	closed atomic.Bool
 }
 
+// quietLogger drops franz-go's per-connection warnings, which repeat for every
+// dial while an agent is down and would swamp the run's log budget.
+type quietLogger struct{ kgo.Logger }
+
+func (l quietLogger) Log(level kgo.LogLevel, msg string, keyvals ...any) {
+	if strings.HasPrefix(msg, "unable to open connection to broker") || strings.HasPrefix(msg, "read from broker errored") {
+		return
+	}
+	l.Logger.Log(level, msg, keyvals...)
+}
+
 // recordHook injects a header when a record is buffered, as a tracing hook
 // injects its trace context, and counts both produce-record hooks.
 type recordHook struct{ m *model }
@@ -136,9 +148,9 @@ func newClientHandle(gen int, cfg clientConfig, seeds []string, m *model) (*clie
 	if cfg.hooks {
 		opts = append(opts, wgo.WithHooks(recordHook{m: m}))
 	}
-	logger := kgo.BasicLogger(os.Stdout, kgo.LogLevelWarn, func() string {
+	logger := quietLogger{kgo.BasicLogger(os.Stdout, kgo.LogLevelWarn, func() string {
 		return time.Now().UTC().Format("15:04:05.000000") + " client" + strconv.Itoa(gen) + " "
-	})
+	})}
 	c, err := wgo.NewWarpstreamClient(logger, prometheus.NewRegistry(), opts...)
 	if err != nil {
 		return nil, err

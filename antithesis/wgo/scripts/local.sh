@@ -20,7 +20,7 @@ docker compose down -v --remove-orphans >/dev/null 2>&1 || true
 docker compose build
 docker compose up -d
 docker compose exec -T driver /opt/antithesis/test/v1/main/first_start_workload
-timeout 600 sh -c 'until docker compose exec -T driver grep -qs antithesis_setup /coverage/driver/sdk.jsonl; do sleep 2; done'
+timeout 600 sh -c 'until docker compose exec -T driver grep -qs antithesis_setup /coverage/sdk-driver.jsonl; do sleep 2; done'
 echo "setup complete; running workload for ${seconds}s (output in $out)"
 sleep "$seconds"
 
@@ -28,7 +28,7 @@ docker compose exec -T driver curl -s localhost:8080/stats > "$out/stats.txt" ||
 docker compose stop -t 30
 docker compose logs --no-color > "$out/compose.log"
 for svc in driver agent1 agent2 agent3 agent4; do
-  docker compose cp "$svc:/coverage/$svc/sdk.jsonl" "$out/sdk-$svc.jsonl" 2>/dev/null || true
+  docker compose cp "driver:/coverage/sdk-$svc.jsonl" "$out/sdk-$svc.jsonl" 2>/dev/null || true
 done
 docker compose cp driver:/coverage/driver "$out/gocover" >/dev/null 2>&1 || true
 docker compose ps -a > "$out/ps.txt"

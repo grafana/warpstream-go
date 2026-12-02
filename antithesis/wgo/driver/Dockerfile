@@ -28,7 +28,7 @@ RUN mkdir -p /symbols && cd antithesis/wgo && \
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq procps && \
-    rm -rf /var/lib/apt/lists/* && mkdir -p /control /coverage/driver /coverage/agent1 /coverage/agent2 /coverage/agent3 /coverage/agent4
+    rm -rf /var/lib/apt/lists/* && mkdir -p /control /coverage
 COPY --from=build /out/driver /usr/local/bin/driver
 COPY --from=build /symbols /symbols
 COPY antithesis/wgo/driver/first_start_workload antithesis/wgo/driver/serial_driver_wait /opt/antithesis/test/v1/main/

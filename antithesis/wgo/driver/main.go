@@ -49,6 +49,12 @@ func main() {
 		seeds = append(seeds, h+":9092")
 	}
 
+	if dir := os.Getenv("GOCOVERDIR"); dir != "" {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	if dir := os.Getenv("GOCOVERDIR"); dir != "" {
+		_ = os.MkdirAll(dir, 0o755)
+	}
 	m := newModel()
 	ctl := newController(envOr("CONTROL_PATH", "/control/control.json"), agents)
 	if err := ctl.init(); err != nil {
@@ -86,6 +92,11 @@ func main() {
 	assert.Reachable("the workload starts", nil)
 	m.active.Store(true)
 	log.Printf("workload active")
+	go func() {
+		for range time.Tick(30 * time.Second) {
+			log.Printf("stats: %s", m.stats())
+		}
+	}()
 
 	if s := os.Getenv("DRIVER_EVENTUALLY_AFTER"); s != "" {
 		secs, err := strconv.Atoi(s)
@@ -130,9 +141,7 @@ func serveStore(m *model) {
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, _ *http.Request) {
-		n, _ := m.outstandingSummary(0)
-		fmt.Fprintf(w, "outstanding=%d acked=%d failed=%d rejected=%d stored=%d duplicates=%d failed_but_stored=%d\n",
-			n, m.acked.Load(), m.failed.Load(), m.rejects.Load(), m.storedN.Load(), m.dupes.Load(), m.lateFail.Load())
+		fmt.Fprintln(w, m.stats())
 	})
 	srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	log.Fatal(srv.ListenAndServe())
