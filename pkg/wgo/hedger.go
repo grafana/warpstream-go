@@ -163,7 +163,7 @@ func NewHedger(inner DirectProducer, tracker AgentStatsReader, strategy Partitio
 		metrics:  m,
 		logger:   logger,
 	}
-	h.hedgeBuffer = NewClusterBuffer[routedEncodedTopicPartitionRecords](linger, batchMaxBytes, func(ctx context.Context, nodeID int32, parts []routedEncodedTopicPartitionRecords) ProduceResult {
+	h.hedgeBuffer = NewClusterBuffer[routedEncodedTopicPartitionRecords](bufferHedge, linger, batchMaxBytes, func(ctx context.Context, nodeID int32, parts []routedEncodedTopicPartitionRecords) ProduceResult {
 		// Every hedge-buffer flush is one hedge wire request (possibly
 		// covering multiple partitions). The companion primary counter is
 		// incremented in ProduceSync.

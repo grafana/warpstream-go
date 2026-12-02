@@ -3090,3 +3090,58 @@ func TestWarpstreamClient_RoutingMetricsReconcile(t *testing.T) {
 		assert.Equal(t, float64(3), testutil.ToFloat64(c.metrics.routingMisses[routingMissPartitionOutOfRange]))
 	})
 }
+
+func TestWarpstreamClient_BufferMaxBytesGauge(t *testing.T) {
+	gaugeValue := func(t *testing.T, reg *prometheus.Registry) float64 {
+		t.Helper()
+		families, err := reg.Gather()
+		require.NoError(t, err)
+		for _, f := range families {
+			if f.GetName() == "warpstream_produce_buffer_max_bytes" {
+				require.Len(t, f.GetMetric(), 1)
+				assert.Empty(t, f.GetMetric()[0].GetLabel())
+				return f.GetMetric()[0].GetGauge().GetValue()
+			}
+		}
+		require.Fail(t, "warpstream_produce_buffer_max_bytes not exported")
+		return 0
+	}
+
+	for _, budget := range []int32{DefaultBatchMaxBytes, 123_456} {
+		t.Run("", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := &kfake.VirtualNetwork{}
+				_, addr := testkafka.CreateCluster(t, 2, "budget", testkafka.WithNumBrokers(2), testkafka.WithVirtualNetwork(vnet))
+				// Separate registries per client avoid registration collisions.
+				reg := prometheus.NewPedanticRegistry()
+				opts := append(testWarpstreamOpts(addr, "budget"), WithDialer(vnet.DialContext), WithBatchMaxBytes(budget))
+				c, err := NewWarpstreamClient(nil, reg, opts...)
+				require.NoError(t, err)
+				t.Cleanup(c.Close)
+
+				assert.Equal(t, float64(budget), gaugeValue(t, reg))
+				// The gauge keeps reporting the configured value with no flushes.
+				assert.Equal(t, float64(budget), gaugeValue(t, reg))
+			})
+		})
+	}
+}
+
+func TestWarpstreamClient_ProduceCountsPrimaryBufferFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := &kfake.VirtualNetwork{}
+		_, addr := testkafka.CreateCluster(t, 2, "flush-metrics", testkafka.WithNumBrokers(2), testkafka.WithVirtualNetwork(vnet))
+		opts := append(testWarpstreamOpts(addr, "flush-metrics"), WithDialer(vnet.DialContext))
+		c, err := NewWarpstreamClient(nil, prometheus.NewPedanticRegistry(), opts...)
+		require.NoError(t, err)
+		t.Cleanup(c.Close)
+
+		record := &kgo.Record{Topic: "flush-metrics", Partition: 0, Value: make([]byte, 100), Timestamp: time.UnixMilli(1000)}
+		want := float64(singleRecordBatchEstimateBytes(record))
+		require.NoError(t, c.ProduceSync(context.Background(), []*kgo.Record{record}).FirstErr())
+		synctest.Wait()
+
+		// One record, flushed by the 10ms linger of testWarpstreamOpts.
+		assertBufferFlushes(t, c.metrics, primaryFlushes(map[flushReason]flushObservation{flushReasonTimeBudgetExceeded: {1, want, 1}}))
+	})
+}

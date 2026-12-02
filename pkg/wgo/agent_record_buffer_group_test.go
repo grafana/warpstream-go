@@ -62,7 +62,7 @@ func groupUnit() int64 {
 }
 
 func newGroupTestBuffer(budgetUnits int64, linger time.Duration, rec *groupFlushRecorder) *AgentBuffer[routedEncodedTopicPartitionRecords] {
-	return NewAgentBuffer[routedEncodedTopicPartitionRecords](1, linger, int32(budgetUnits*groupUnit()), rec.flush, newMetrics(prometheus.NewRegistry()))
+	return NewAgentBuffer[routedEncodedTopicPartitionRecords](bufferPrimary, 1, linger, int32(budgetUnits*groupUnit()), rec.flush, newMetrics(prometheus.NewRegistry()))
 }
 
 func TestAgentBuffer_MultiAddNoOverflowSplit(t *testing.T) {
@@ -76,46 +76,62 @@ func TestAgentBuffer_MultiAddNoOverflowSplit(t *testing.T) {
 		flushedBeforeClose [][]int32
 		// afterClose is every flush once Close drains the rest.
 		afterClose [][]int32
+		// reasonsBeforeClose and reasonsAfterClose count the flushes by reason at
+		// the same two points.
+		reasonsBeforeClose map[flushReason]uint64
+		reasonsAfterClose  map[flushReason]uint64
 	}{
 		{
 			name: "empty buffer, group fits", budget: 4, group: []int32{0, 1},
 			flushedBeforeClose: nil, afterClose: [][]int32{{0, 1}},
+			reasonsAfterClose: map[flushReason]uint64{flushReasonBufferClosed: 1},
 		},
 		{
 			name: "fits remaining capacity joins the pending batch", budget: 4, prefill: [][]int32{{5}}, group: []int32{0, 1},
 			flushedBeforeClose: nil, afterClose: [][]int32{{0, 1, 5}},
+			reasonsAfterClose: map[flushReason]uint64{flushReasonBufferClosed: 1},
 		},
 		{
 			name: "exact fit joins the pending batch", budget: 4, prefill: [][]int32{{5}, {6}}, group: []int32{0, 1},
 			flushedBeforeClose: nil, afterClose: [][]int32{{0, 1, 5, 6}},
+			reasonsAfterClose: map[flushReason]uint64{flushReasonBufferClosed: 1},
 		},
 		{
 			name: "fits only after a preflush", budget: 4, prefill: [][]int32{{5}, {6}, {7}}, group: []int32{0, 1},
 			flushedBeforeClose: [][]int32{{5, 6, 7}}, afterClose: [][]int32{{5, 6, 7}, {0, 1}},
+			reasonsBeforeClose: map[flushReason]uint64{flushReasonSizeBudgetExceeded: 1},
+			reasonsAfterClose:  map[flushReason]uint64{flushReasonSizeBudgetExceeded: 1, flushReasonBufferClosed: 1},
 		},
 		{
 			name: "oversized group on an empty buffer is flushed alone at once", budget: 2, group: []int32{0, 1, 2},
 			flushedBeforeClose: [][]int32{{0, 1, 2}}, afterClose: [][]int32{{0, 1, 2}},
+			reasonsBeforeClose: map[flushReason]uint64{flushReasonSizeBudgetExceeded: 1},
+			reasonsAfterClose:  map[flushReason]uint64{flushReasonSizeBudgetExceeded: 1},
 		},
 		{
 			name: "oversized group flushes pending contents separately first", budget: 2, prefill: [][]int32{{5}}, group: []int32{0, 1, 2},
 			flushedBeforeClose: [][]int32{{5}, {0, 1, 2}}, afterClose: [][]int32{{5}, {0, 1, 2}},
+			reasonsBeforeClose: map[flushReason]uint64{flushReasonSizeBudgetExceeded: 2},
+			reasonsAfterClose:  map[flushReason]uint64{flushReasonSizeBudgetExceeded: 2},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				rec := &groupFlushRecorder{}
-				b := newGroupTestBuffer(tc.budget, time.Hour, rec)
+				m := newMetrics(prometheus.NewRegistry())
+				b := NewAgentBuffer[routedEncodedTopicPartitionRecords](bufferPrimary, 1, time.Hour, int32(tc.budget*groupUnit()), rec.flush, m)
 				for _, p := range tc.prefill {
 					b.multiAddNoOverflowSplit(groupTestGroup(p...))
 				}
 				b.multiAddNoOverflowSplit(groupTestGroup(tc.group...))
 				synctest.Wait()
 				assert.ElementsMatch(t, tc.flushedBeforeClose, rec.snapshot())
+				assertBufferFlushCounts(t, m, bufferPrimary, tc.reasonsBeforeClose)
 				b.Close()
 				synctest.Wait()
 				assert.ElementsMatch(t, tc.afterClose, rec.snapshot())
+				assertBufferFlushCounts(t, m, bufferPrimary, tc.reasonsAfterClose)
 			})
 		})
 	}
@@ -384,7 +400,7 @@ func assertGroupsWhole(t *testing.T, calls [][]string, out *outcomeLog, groups, 
 }
 
 func newMarkerBuffer(budgetUnits int64, linger time.Duration, rec *markerFlushRecorder) *AgentBuffer[routedEncodedTopicPartitionRecords] {
-	return NewAgentBuffer[routedEncodedTopicPartitionRecords](1, linger, int32(budgetUnits*groupUnit()), rec.flush, newMetrics(prometheus.NewRegistry()))
+	return NewAgentBuffer[routedEncodedTopicPartitionRecords](bufferPrimary, 1, linger, int32(budgetUnits*groupUnit()), rec.flush, newMetrics(prometheus.NewRegistry()))
 }
 
 func TestAgentBuffer_MultiAddNoOverflowSplitConcurrentGroupsStayWhole(t *testing.T) {
