@@ -59,6 +59,8 @@ Candidates are keyed by NodeID and assume each NodeID is its own agent. If Metad
 
 Records are buffered through a `ClusterRecordBuffer`, which bins them by the destination agent picked at routing time, then through a per-agent `AgentRecordBuffer`, which applies a configurable linger window before flushing. Each flush ships one Produce request to one agent carrying batches for as many partitions as the buffer accumulated.
 
+Linger starts at the first pending record and is shared by records that join; it is not reset per admission. After a flush, the next batch gets its own timer; a callback from an earlier timer cannot flush it. Size pressure and Close can flush a batch earlier, while scheduling and lock contention can delay timer execution.
+
 Linger by agent (not by partition) is what lets a single wire request fan out across many partitions, and what makes the hedge cascade efficient: a hedge wave sends one request per fallback-agent too, not one per partition.
 
 `BatchMaxBytes` is an uncompressed admission and batching budget. `Produce` and `ProduceSync` reject an individual record whose standalone batch estimate exceeds it. Primary buffering can split unencoded multi-record partition items; for fitting items, it flushes before their summed estimates would exceed the budget. Equality is accepted.

@@ -1608,7 +1608,7 @@ func TestHedger_ProduceSync(t *testing.T) {
 			agentBuffers[agent] = b
 		}
 		flush := func(agent int32) {
-			agentBuffers[agent].timerFlush()
+			forceTimerFlush(agentBuffers[agent])
 		}
 		waitBuffered := func(agent int32, want ...string) {
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -1725,7 +1725,7 @@ func TestHedger_ProduceSync(t *testing.T) {
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
 			assert.ElementsMatch(c, []string{"ok", "bad"}, bufferedRecordValues(agentBuffer))
 		}, time.Second, time.Millisecond)
-		agentBuffer.timerFlush()
+		forceTimerFlush(agentBuffer)
 
 		for _, done := range []<-chan struct{}{doneOK, doneBad} {
 			select {
@@ -1797,7 +1797,7 @@ func TestHedger_ProduceSync(t *testing.T) {
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
 			assert.ElementsMatch(c, []string{"a", "b"}, bufferedRecordValues(agentBuffer))
 		}, time.Second, time.Millisecond)
-		agentBuffer.timerFlush()
+		forceTimerFlush(agentBuffer)
 
 		select {
 		case <-done:
@@ -1866,7 +1866,7 @@ func TestHedger_AttemptPayloadCountsMergedHedgeFlush(t *testing.T) {
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.ElementsMatch(c, []string{"caller-1", "caller-2"}, bufferedRecordValues(buffer))
 	}, time.Second, time.Millisecond)
-	buffer.timerFlush()
+	forceTimerFlush(buffer)
 	for _, done := range []<-chan struct{}{done1, done2} {
 		select {
 		case <-done:
