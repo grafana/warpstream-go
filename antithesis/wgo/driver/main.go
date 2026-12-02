@@ -21,6 +21,7 @@ import (
 
 	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/antithesishq/antithesis-sdk-go/lifecycle"
+	"github.com/antithesishq/antithesis-sdk-go/random"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"hegel.dev/go/hegel"
@@ -287,6 +288,28 @@ func eventually(mc *machine) {
 	}
 	assert.Always(served, "every partition accepts produces once faults stop", map[string]any{"client": h.gen, "config": h.cfg.String()})
 
+	// One agent failing every request must not fail a produce: the cascade
+	// after a primary failure always tries another agent.
+	if served && h.cfg.maxHedgeAgents >= 2 {
+		bad := mc.ctl.agents[random.GetRandom()%uint64(len(mc.ctl.agents))]
+		b := proto.Behaviour{Name: "broken"}
+		switch random.GetRandom() % 3 {
+		case 0:
+			b.ErrorPct, b.ErrorCodes = 100, retriableCodes
+		case 1:
+			b.OmitPct = 100
+		default:
+			b.ClosePct = 100
+		}
+		b.StoreOnError = random.GetRandom()%2 == 0
+		mc.ctl.force(bad, b)
+		ok := produceEveryPartition(mc, h.cfg.resolveBound())
+		assert.Always(ok, "with one agent broken, every partition still accepts produces", map[string]any{
+			"agent": bad, "behaviour": b, "client": h.gen, "config": h.cfg.String(),
+		})
+		mc.ctl.force(bad, proto.Healthy())
+	}
+
 	closed := make(chan struct{})
 	go func() {
 		h.c.Close()
@@ -295,6 +318,10 @@ func eventually(mc *machine) {
 	select {
 	case <-closed:
 		assert.Always(true, "the client closes once faults stop", nil)
+		records, bytes := h.c.BufferedProduceRecords(), h.c.BufferedProduceBytes()
+		assert.Always(records == 0 && bytes == 0, "buffered record and byte counts return to zero once the client closes", map[string]any{
+			"records": records, "bytes": bytes, "client": h.gen,
+		})
 	case <-time.After(h.cfg.resolveBound()):
 		assert.Always(false, "the client closes once faults stop", map[string]any{"client": h.gen})
 	}

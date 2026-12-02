@@ -70,6 +70,20 @@ func (ct *controller) heal() {
 	log.Printf("control seq %d: healed and frozen", ct.c.Seq)
 }
 
+// force sets one agent's behaviour even while the control state is frozen.
+func (ct *controller) force(agent int32, b proto.Behaviour) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	agents := make(map[int32]proto.Behaviour, len(ct.c.Agents))
+	for k, v := range ct.c.Agents {
+		agents[k] = v
+	}
+	agents[agent] = b
+	ct.c.Agents = agents
+	ct.write()
+	log.Printf("control seq %d: agent %d is %s (forced)", ct.c.Seq, agent, b.Name)
+}
+
 func (ct *controller) grownLocked() int32 {
 	t, _ := ct.c.Topic(proto.GrowTopic)
 	return t.Partitions
