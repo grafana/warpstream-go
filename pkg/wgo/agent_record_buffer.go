@@ -31,11 +31,10 @@ type AgentFlushFunc[W routedBatch[W]] func(ctx context.Context, nodeID int32, wi
 //
 // Two design choices stand out:
 //
-//   - Linger allows records to accumulate into fewer Produce requests.
-//     Size pressure and Close can flush earlier; scheduling and lock
-//     contention can delay the timer callback. multiAddNoOverflowSplit flushes
-//     pending contents before items that do not fit together, and flushes items
-//     larger than the budget at once.
+//   - Linger batches records into fewer Produce requests to reduce request
+//     overhead. multiAddNoOverflowSplit keeps each group together by flushing
+//     pending items before a group that would exceed the budget, and flushing
+//     oversized groups immediately.
 //   - Each flush runs in its own goroutine so the buffer can immediately
 //     start accumulating the next batch. This means multiple Produce
 //     requests to the same agent can be in flight concurrently. There is
@@ -236,7 +235,7 @@ func (a *AgentBuffer[W]) timerFlush(generation uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// A stopped timer's callback may still run after a new batch starts.
-	if a.closed || a.nextProduceFlushTimer == nil || generation != a.nextProduceFlushTimerGeneration {
+	if generation != a.nextProduceFlushTimerGeneration {
 		return
 	}
 	a.startFlushLocked(flushReasonTimeBudgetExceeded)
@@ -251,7 +250,7 @@ func (a *AgentBuffer[W]) startFlushLocked(reason flushReason) {
 	}
 	if a.nextProduceFlushTimer != nil {
 		// Stop cannot cancel a callback already waiting for a.mu.
-		// timerFlush rejects it after this timer is cleared or replaced.
+		// The generation check prevents it from flushing a later batch.
 		a.nextProduceFlushTimer.Stop()
 		a.nextProduceFlushTimer = nil
 	}
