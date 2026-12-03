@@ -383,6 +383,25 @@ func eventually(mc *machine) {
 		mc.ctl.force(bad, proto.Healthy())
 	}
 
+	// A stalled agent must not fail a produce either: the hedge timer fires a
+	// fallback at about MinHedgeDelay, well inside WriteTimeout.
+	if served && demoted+suppressed == 0 && h.cfg.maxHedgeAgents >= 2 && h.cfg.minHedgeDelay+time.Second < h.cfg.writeTimeout {
+		slow := mc.ctl.agents[random.GetRandom()%uint64(len(mc.ctl.agents))]
+		stall := int(3 * h.cfg.writeTimeout.Milliseconds())
+		mc.ctl.force(slow, proto.Behaviour{Name: "stalled", LatencyMinMs: stall, LatencyMaxMs: stall})
+		before := h.metrics("hedge", "failed_total")
+		ok, errs := produceEveryPartition(mc, h, h.cfg.resolveBound())
+		details := map[string]any{
+			"agent": slow, "client": h.gen, "config": h.cfg.String(), "errors": errs,
+			"metrics_before": before, "metrics_after": h.metrics("hedge", "failed_total"),
+		}
+		if !ok {
+			log.Printf("eventually: with agent %d stalled: %v", slow, details)
+		}
+		assert.Always(ok, "with one agent stalled, every partition still accepts produces through a hedge", details)
+		mc.ctl.force(slow, proto.Healthy())
+	}
+
 	closed := make(chan struct{})
 	go func() {
 		h.c.Close()
