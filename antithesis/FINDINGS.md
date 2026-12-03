@@ -108,7 +108,7 @@ stalled-agent guarantee only for `SlowMultiplier >= 1.5`.
 | `126969676e31fea29d54caaab9e5c47a-67-43` | 48 (cancelled) | eventually holds one client; restored means not demoted and not suppressed; throttling agents; goroutine-leak check | finding 3 (4 counterexamples); 1 more from judging recovery before fault-period errors aged out of the stats window (workload, fixed) |
 | `fa183173cb3d037a06530ef865000bd6-67-43` | 48 | cancellation fix; recovery judged after a full stats window | nothing failed; the broken-agent check passed in about 1,800 eventuallys; no driver crashes or panics |
 | `edec1f9a2155b597892acecc52c3a63e-67-43` | 72 | stalled agent hedged around once faults stop | finding 5 (272 counterexamples, all `SlowMultiplier=1.0`); everything else passed; no driver crashes |
-| `3f59faffac795e13b5f6fce464c88c66-67-43` | 24 | stalled-agent check scoped to `SlowMultiplier >= 1.5` | in progress |
+| `3f59faffac795e13b5f6fce464c88c66-67-43` | 24 | stalled-agent check scoped to `SlowMultiplier >= 1.5` | nothing failed; no driver crashes |
 
 ## Notes
 
