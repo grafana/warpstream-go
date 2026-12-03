@@ -31,6 +31,32 @@ Fix: a demoted agent without qualifying stats goes through the restore
 transition (entry cleared, `restored` counted). Test:
 `TestDemoter_FailOpenClearsDemotion`. README updated.
 
+## 4. A decided hedge race kills the agent's connection and fails unrelated requests (fixed)
+
+Found by Antithesis in run `126969676e31fea29d54caaab9e5c47a-67-43`: "with one
+agent broken, every partition still accepts produces" failed after faults
+stopped and every agent had recovered. In each counterexample the failed
+partition's single fallback attempt (`MaxHedgeAgents=2`) failed with a
+transport error on a healthy agent, in the same moment as a canceled attempt.
+
+franz-go closes a broker connection when a request's context is canceled while
+it awaits its response, and every other request in flight on that connection
+fails ("the broker connection has died"). The Hedger runs the primary attempt
+under a context it cancels as soon as the race is decided, for example when a
+fallback wins. That killed the primary agent's produce connection and failed
+other flushes' attempts to the same agent, including other calls' hedge legs:
+they spent their hedge budget, failing records when it had no slack, and
+counted as errors toward demoting an agent that was only slow. A probe to a
+demoted agent races an immediate fallback, so its canceled attempt also went
+unrecorded and the agent's recovery went unseen.
+
+Fix: `KafkaDirectProducer` keeps the caller's deadline but ignores its
+cancellation, so a sent request runs to its deadline and is still recorded.
+Test: `TestKafkaDirectProducer_CancelSparesOtherAttempts` (fails before the fix
+with "the broker connection has died"). README updated. `make simulation`
+results are unchanged; its latency is injected after kfake answers, so it never
+cancels a request still awaiting its response.
+
 ## 3. Design question: demoted agents are never last-resort fallbacks (not changed)
 
 Found by Antithesis in run `f4fb273bb840b9af25fb5fd7d55b3fca-67-43`: property
@@ -61,7 +87,8 @@ decision for the maintainers.
 | `f2f4b1b1226f77b5143407324f295145-67-43` | 24 | agents store failed/omitted/dropped partitions only on `StoreOnError`; hedge-budget, `Produce` return-time and rejected-timestamp checks | nothing failed |
 | `f4fb273bb840b9af25fb5fd7d55b3fca-67-43` | 48 (cancelled at 38) | record reuse after completion; one broken agent after faults stop; buffer counts after `Close`; sparse Metadata and hidden topics | finding 3 (a check stricter than the design); everything else passed |
 | `9289994f1a8fe0d887bb2a5fdc0de2d3-67-43` | 48 (cancelled) | demoter fix; flush-coverage assertion; wait for demotions before breaking an agent | the broken-agent check still failed: a client restart could swap the client partway through the eventually, and the demoted gauge reads 0 while demotion is suppressed (workload bugs, fixed) |
-| `126969676e31fea29d54caaab9e5c47a-67-43` | 48 | eventually holds one client; restored means not demoted and not suppressed; throttling agents; goroutine-leak check | in progress |
+| `126969676e31fea29d54caaab9e5c47a-67-43` | 48 (cancelled) | eventually holds one client; restored means not demoted and not suppressed; throttling agents; goroutine-leak check | finding 4 (4 counterexamples); 1 more from judging recovery before fault-period errors aged out of the stats window (workload, fixed) |
+| `fa183173cb3d037a06530ef865000bd6-67-43` | 48 | cancellation fix; recovery judged after a full stats window | in progress |
 
 ## Notes
 
