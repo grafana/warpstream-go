@@ -9,6 +9,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -242,6 +243,7 @@ func newProduceResultAccumulator(partitions []encodedTopicPartitionRecords) (*pr
 		key := topicPartition{topic: p.topic, partition: p.partition}
 		if _, exists := a.pending[key]; exists {
 			// Reject duplicates: the merge logic assumes one entry per key.
+			assert.Unreachable("a hedge cascade receives a partition twice", map[string]any{"topic": p.topic, "partition": p.partition})
 			return nil, fmt.Errorf("duplicate topic-partition in input: topic=%q partition=%d", p.topic, p.partition)
 		}
 		a.pending[key] = p
@@ -273,6 +275,7 @@ func (a *produceResultAccumulator) accumulate(res scopedProduceResult) {
 		// it's non-retriable so the caller can stop retrying.
 		a.lastErr = getProduceResultErr(resErr)
 		if !a.lastErr.retriable {
+			assert.Reachable("a non-retriable error stops a hedge cascade", nil)
 			a.aborted = true
 		}
 		// Capture per-partition error entries so response() can surface

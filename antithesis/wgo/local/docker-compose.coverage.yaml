@@ -1,0 +1,42 @@
+# Local-loop overlay: Go coverage builds, SDK output to files, and the
+# eventually off unless DRIVER_EVENTUALLY_AFTER is set. Paths resolve from
+# config/, the first compose file.
+x-agent-coverage: &agent-coverage
+  image: wgo-antithesis-agent:coverage
+  build:
+    context: ../../..
+    dockerfile: antithesis/wgo/agent/Dockerfile
+    args: {COVERAGE: "1"}
+
+services:
+  agent1:
+    <<: *agent-coverage
+    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/sdk-agent1.jsonl}
+    volumes: [control:/control, {type: volume, source: coverage, target: /coverage, volume: {nocopy: true}}]
+  agent2:
+    <<: *agent-coverage
+    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/sdk-agent2.jsonl}
+    volumes: [control:/control, {type: volume, source: coverage, target: /coverage, volume: {nocopy: true}}]
+  agent3:
+    <<: *agent-coverage
+    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/sdk-agent3.jsonl}
+    volumes: [control:/control, {type: volume, source: coverage, target: /coverage, volume: {nocopy: true}}]
+  agent4:
+    <<: *agent-coverage
+    environment: {ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/sdk-agent4.jsonl}
+    volumes: [control:/control, {type: volume, source: coverage, target: /coverage, volume: {nocopy: true}}]
+  driver:
+    image: wgo-antithesis-driver:coverage
+    build:
+      context: ../../..
+      dockerfile: antithesis/wgo/driver/Dockerfile
+      args: {COVERAGE: "1"}
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/sdk-driver.jsonl
+      GOCOVERDIR: /coverage/driver
+      DRIVER_EVENTUALLY_DISABLED: ${DRIVER_EVENTUALLY_DISABLED:-1}
+      DRIVER_EVENTUALLY_AFTER: ${DRIVER_EVENTUALLY_AFTER:-}
+    volumes: [control:/control, {type: volume, source: coverage, target: /coverage, volume: {nocopy: true}}]
+
+volumes:
+  coverage:

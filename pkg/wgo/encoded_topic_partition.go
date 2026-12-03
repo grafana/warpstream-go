@@ -3,6 +3,7 @@ package wgo
 import (
 	"fmt"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -98,6 +99,7 @@ func (p routedEncodedTopicPartitionRecords) mergeWith(others []routedEncodedTopi
 		}
 	}
 
+	assert.Reachable("hedge legs for one partition are merged into one batch", nil)
 	records := decodeBatch(p.encoded)
 	for _, o := range others {
 		records = append(records, decodeBatch(o.encoded)...)

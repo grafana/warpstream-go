@@ -5,6 +5,8 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 )
 
 // errBufferClosed is returned to Add callers attempting to enqueue after Close.
@@ -99,6 +101,7 @@ func (a *AgentBuffer[W]) Add(p promised[W]) {
 		// Closed buffer: there is no flush to carry the outcome, so resolve the
 		// item's done synchronously with errBufferClosed.
 		a.mu.Unlock()
+		assert.Reachable("a record reaches an agent buffer after it closed", nil)
 		p.done(ProduceResult{err: errBufferClosed})
 		return
 	}
@@ -134,6 +137,7 @@ func (a *AgentBuffer[W]) MultiAdd(items []promised[W]) {
 		// every item's done synchronously with errBufferClosed.
 		a.mu.Unlock()
 		for _, p := range chunks {
+			assert.Reachable("a record reaches an agent buffer after it closed", nil)
 			p.done(ProduceResult{err: errBufferClosed})
 		}
 		return
@@ -166,6 +170,7 @@ func (a *AgentBuffer[W]) multiAddNoOverflowSplit(items []promised[W]) {
 	if a.closed {
 		a.mu.Unlock()
 		for _, p := range items {
+			assert.Reachable("a record reaches an agent buffer after it closed", nil)
 			p.done(ProduceResult{err: errBufferClosed})
 		}
 		return

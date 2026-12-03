@@ -1,0 +1,78 @@
+//go:build !no_antithesis_sdk
+
+package assert
+
+import (
+	"sync"
+	"sync/atomic"
+
+	"github.com/antithesishq/antithesis-sdk-go/internal"
+)
+
+// Tracking info for one assertion id.
+type trackerInfo struct {
+	Filename  string
+	Classname string
+
+	passEmitted atomic.Bool
+	failEmitted atomic.Bool
+	// Serializes only first-emission attempts (including retries after an
+	// emission error); never taken once a flag is set.
+	emitMutex sync.Mutex
+}
+
+// assertTracker keeps track of the unique asserts evaluated.
+var assertTracker sync.Map // message key -> *trackerInfo
+
+func getTrackerEntry(messageKey string, filename string, classname string) *trackerInfo {
+	if entry, ok := assertTracker.Load(messageKey); ok {
+		return entry.(*trackerInfo)
+	}
+	entry, _ := assertTracker.LoadOrStore(messageKey,
+		&trackerInfo{Filename: filename, Classname: classname})
+	return entry.(*trackerInfo)
+}
+
+// Build and emit records only after winning the gate, including under contention.
+func (ti *trackerInfo) emit(hit, condition bool, emit func() error) {
+	if !hit {
+		emit()
+		return
+	}
+	flag := &ti.passEmitted
+	if !condition {
+		flag = &ti.failEmitted
+	}
+	if flag.Load() {
+		return
+	}
+	ti.emitMutex.Lock()
+	defer ti.emitMutex.Unlock()
+	if flag.Load() {
+		return
+	}
+	// Failed emissions remain eligible for retry.
+	if emit() == nil {
+		flag.Store(true)
+	}
+}
+
+// Whether this assertion id has already emitted for this condition — i.e.
+// whether an evaluation can return before capturing its location.
+func trackerEmitted(id string, condition bool) bool {
+	entry, ok := assertTracker.Load(id)
+	if !ok {
+		return false
+	}
+	ti := entry.(*trackerInfo)
+	if condition {
+		return ti.passEmitted.Load()
+	}
+	return ti.failEmitted.Load()
+}
+
+func emitAssert(ai *assertInfo) error {
+	// The version message is emitted by the internal package when the
+	// handler initializes, before any output can happen.
+	return internal.Json_data(ai.event())
+}

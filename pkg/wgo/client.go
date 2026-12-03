@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -22,6 +23,12 @@ import (
 // TopicID load-bearing and require dropping the topic name from requests,
 // which we do not need today.
 const ProduceAPIVersion int16 = 11
+
+// franz-go's default kgo.MetadataMinAge, and the smallest it accepts.
+const (
+	kgoDefaultMetadataMinAge = 5 * time.Second
+	kgoMinMetadataMinAge     = 10 * time.Millisecond
+)
 
 // apiVersionsMaxVersion caps the ApiVersions request, which franz-go sends
 // before any version negotiation. WarpStream agents close the connection on
@@ -368,7 +375,15 @@ func (c *WarpstreamClient) flushBatch(ctx context.Context, nodeID int32, partiti
 
 	flushCtx, cancel := context.WithTimeout(ctx, c.cfg.WriteTimeout)
 	defer cancel()
-	return c.hedger.ProduceSync(flushCtx, nodeID, encoded)
+	res := c.hedger.ProduceSync(flushCtx, nodeID, encoded)
+	// A partition missing from a response reads as success to recordErrFromResult.
+	if res.resp != nil {
+		missing, found := firstMissingProducePartition(res.resp, unrouteEncodedTopicPartitionRecords(encoded))
+		assert.Always(!found, "a flush result reports every partition it sent", map[string]any{
+			"node_id": nodeID, "topic": missing.topic, "partition": missing.partition,
+		})
+	}
+	return res
 }
 
 // BufferedProduceBytes returns the bytes of all records awaiting ack.
@@ -420,6 +435,7 @@ func (b *refreshBackoff) advance() {
 	// time.Duration is an int64. Doubling past MaxInt64 wraps negative.
 	// At or below half the ceiling, delay*2 still fits and stays within it.
 	if b.delay > b.ceiling/2 {
+		assert.Reachable("on-demand metadata refreshes back off to the ceiling", nil)
 		b.delay = b.ceiling
 		return
 	}
@@ -725,13 +741,17 @@ func recordErrFromResult(res ProduceResult, topic string, partition int32) error
 // connection management and metadata. It wires the kprom transport-metrics
 // hook (registered on reg) alongside any caller hooks from cfg.
 func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kgo.Client, error) {
+	// franz-go rejects a max age below its min age, which defaults to 5s and
+	// may not go below 10ms; Validate accepts any positive refresh interval.
+	metadataMaxAge := max(cfg.MetadataRefreshInterval, kgoMinMetadataMinAge)
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Address...),
 		kgo.ClientID(cfg.ClientID),
 		kgo.WithLogger(logger),
 		kgo.DialTimeout(cfg.DialTimeout),
 		kgo.RequestTimeoutOverhead(cfg.WriteTimeout),
-		kgo.MetadataMaxAge(cfg.MetadataRefreshInterval),
+		kgo.MetadataMaxAge(metadataMaxAge),
+		kgo.MetadataMinAge(min(metadataMaxAge, kgoDefaultMetadataMinAge)),
 
 		// Disable franz-go's own buffered-records / buffered-bytes caps. The
 		// produce path is enforced one level up.

@@ -1,0 +1,9 @@
+*
+!go.mod
+!go.sum
+!pkg/wgo
+!antithesis/wgo
+antithesis/wgo/config
+antithesis/wgo/local
+antithesis/wgo/scripts
+**/*_test.go

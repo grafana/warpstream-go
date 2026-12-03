@@ -3,6 +3,7 @@ package wgo
 import (
 	"encoding/binary"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/cespare/xxhash/v2"
 )
 
@@ -239,6 +240,7 @@ func (s *DefaultPartitionAssignmentStrategy) candidatesWithRoute(topic string, p
 		h = hashTopicPartition(topic, partition)
 		leader = s.agents[h%uint64(len(s.agents))]
 		route = routeStandIn
+		assert.Reachable("a partition without a live leader routes to a stand-in agent", nil)
 	}
 
 	out := make([]Agent, 0, maxCandidates)

@@ -283,7 +283,9 @@ func WithProduceRequestTimeoutOverhead(d time.Duration) Opt {
 }
 
 // WithHealthCheckSlowMultiplier sets the factor over the cluster baseline
-// latency above which an agent is marked slow. Must be >= 1.
+// latency above which an agent is marked slow. Must be >= 1. Near 1, agents
+// just above the mean count as slow, which can trip MaxSlowFraction in a
+// healthy cluster and suppress hedging.
 func WithHealthCheckSlowMultiplier(v float64) Opt {
 	return opt{func(c *Config) { c.HealthCheck.SlowMultiplier = v }}
 }

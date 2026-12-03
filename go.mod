@@ -3,6 +3,7 @@ module github.com/grafana/warpstream-go
 go 1.27.3
 
 require (
+	github.com/antithesishq/antithesis-sdk-go v0.9.0
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/klauspost/compress v1.20.2
 	github.com/prometheus/client_golang v1.25.0

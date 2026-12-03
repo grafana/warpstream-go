@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
@@ -198,6 +199,7 @@ func (h *Hedger) ProduceSync(ctx context.Context, primaryID int32, routedPartiti
 	// histogram since no attempt ran.
 	for _, p := range routedPartitions {
 		if p.nodeID != primaryID {
+			assert.Unreachable("the hedger receives partitions routed to another agent", map[string]any{"node_id": p.nodeID, "primary_id": primaryID})
 			h.metrics.produceRequestsFailed[produceFailureReasonInternalError].Inc()
 			return ProduceResult{err: fmt.Errorf("hedger: partition %s/%d routed to nodeID=%d but primaryID=%d", p.topic, p.partition, p.nodeID, primaryID)}
 		}
@@ -227,8 +229,8 @@ func (h *Hedger) ProduceSync(ctx context.Context, primaryID int32, routedPartiti
 
 	// workCtx scopes both the primary and any hedge waves to this single
 	// ProduceSync call. Canceling it (fallback wins, or function returns)
-	// unwinds in-flight attempts at the next ctx check instead of letting
-	// them run out their per-attempt deadline.
+	// stops waiting on in-flight attempts and ends further waves; an attempt
+	// already handed to KafkaDirectProducer still runs to its deadline.
 	workCtx, cancelWorkCtx := context.WithCancel(ctx)
 	defer cancelWorkCtx()
 
@@ -272,6 +274,7 @@ func (h *Hedger) ProduceSync(ctx context.Context, primaryID int32, routedPartiti
 				return primaryResult
 			}
 
+			assert.Reachable("the hedger retries on other agents after the primary failed", nil)
 			hedged := h.runHedgingAttempts(workCtx, primaryID, partitions, candidates, hedgeTriggerPrimaryFailure)
 			result := selectProduceResult(primaryResult, hedged.result)
 			if hedged.result.succeeded() {
@@ -280,6 +283,7 @@ func (h *Hedger) ProduceSync(ctx context.Context, primaryID int32, routedPartiti
 			observeAttempts(result, hedged.attempts, finalStop(workCtx, primaryResult, result, hedged.stop))
 			return result
 		case <-timer.C:
+			assert.Reachable("the hedge timer fires while the primary is in flight", nil)
 			return raceWithPrimary(hedgeTriggerLatency)
 		}
 	}
@@ -292,6 +296,7 @@ func (h *Hedger) ProduceSync(ctx context.Context, primaryID int32, routedPartiti
 		return primaryResult
 	}
 
+	assert.Reachable("the hedger retries on other agents after the primary failed", nil)
 	hedged := h.runHedgingAttempts(workCtx, primaryID, partitions, candidates, hedgeTriggerPrimaryFailure)
 	result := selectProduceResult(primaryResult, hedged.result)
 	if hedged.result.succeeded() {
@@ -401,6 +406,7 @@ func (h *Hedger) withCoverageCheck(res ProduceResult, nodeID int32, requested []
 		// A successful retry would otherwise hide the incomplete response.
 		log(h.logger, kgo.LogLevelWarn, "warpstream produce response omits requested partitions",
 			"node_id", nodeID, "first_missing_topic", missing.topic, "first_missing_partition", missing.partition)
+		assert.Reachable("a produce response omits a requested partition", nil)
 		res.err = errIncompleteProduceResponse
 	}
 	return res
@@ -409,7 +415,8 @@ func (h *Hedger) withCoverageCheck(res ProduceResult, nodeID int32, requested []
 // runHedgingAttemptsAndRaceWithPrimary races the hedge fallback against
 // the in-flight primary; the first to produce a usable outcome wins.
 // workCtx scopes both legs and is cancelled by the caller's deferred
-// cancel as soon as this function returns, which unwinds the losing leg.
+// cancel as soon as this function returns, which stops the losing leg from
+// starting further waves.
 // The reported attempts is the depth of the winning leg: 1 when the
 // primary wins, the fallback's own depth when the fallback wins.
 // If both legs fail, the fallback's attempt depth is reported.
@@ -429,6 +436,7 @@ func (h *Hedger) runHedgingAttemptsAndRaceWithPrimary(workCtx context.Context, p
 			// We don't wait for the fallback goroutine here — fallbackCh
 			// is buffered (1) so the goroutine self-drains and exits on
 			// its next ctx check after the caller's defer cancels workCtx.
+			assert.Reachable("the primary wins a race the fallback already joined", nil)
 			return hedgerProduceResult{result: primaryResult, attempts: 1}
 		}
 		// Primary failed; the fallback's view supersedes primary's
@@ -445,6 +453,7 @@ func (h *Hedger) runHedgingAttemptsAndRaceWithPrimary(workCtx context.Context, p
 		}
 	case fb := <-fallbackCh:
 		if fb.result.succeeded() {
+			assert.Reachable("a fallback wins the race against an in-flight primary", nil)
 			h.observeHedgeWin(trigger)
 			return fb
 		}
@@ -574,6 +583,7 @@ func (h *Hedger) runHedgingAttempt(workCtx context.Context, acc *produceResultAc
 		// termination even if a strategy returns more entries (or
 		// duplicates) than MaxHedgeAgents.
 		if len(tried[tp]) >= h.cfg.MaxHedgeAgents {
+			assert.Reachable("a hedge cascade reaches MaxHedgeAgents", nil)
 			return false, false, produceStopBudgetCap
 		}
 
@@ -591,6 +601,7 @@ func (h *Hedger) runHedgingAttempt(workCtx context.Context, acc *produceResultAc
 
 		// We exhausted all candidates for this partition. We give up.
 		if !found {
+			assert.Reachable("a hedge cascade runs out of candidate agents", nil)
 			if len(tried[tp]) == 1 {
 				return false, false, produceStopNoAlternate
 			}
@@ -651,6 +662,7 @@ func (h *Hedger) shouldHedge(now time.Time, primaryID int32, partitions []routed
 	// strategy would consume another probe slot through the Demoter.
 	for _, p := range partitions {
 		if p.nodeID == primaryID && p.nodeState == AgentStateDemoted {
+			assert.Reachable("a demoted agent is probed with an immediate fallback", nil)
 			return hedgeDecision{eligible: true, cause: hedgeCauseDemotedProbe}
 		}
 	}
@@ -675,10 +687,12 @@ func (h *Hedger) shouldHedge(now time.Time, primaryID int32, partitions []routed
 	// exactly what we want. At large N the configured fraction dominates
 	// (1/N is tiny) so this is a no-op in production-sized clusters.
 	if clusterStats.SlowFraction > maxFractionFloor(h.health.MaxSlowFraction, clusterStats.SlowContributorsCount) {
+		assert.Reachable("a cluster-wide fraction guard suppresses hedging", nil)
 		h.metrics.hedgeAttemptsSuppressedTotal.WithLabelValues(hedgeSuppressedSlowFraction).Inc()
 		return hedgeDecision{}
 	}
 	if clusterStats.FaultyFraction > maxFractionFloor(h.health.MaxFaultyFraction, clusterStats.FaultyContributorsCount) {
+		assert.Reachable("a cluster-wide fraction guard suppresses hedging", nil)
 		h.metrics.hedgeAttemptsSuppressedTotal.WithLabelValues(hedgeSuppressedFaultyFraction).Inc()
 		return hedgeDecision{}
 	}
