@@ -206,6 +206,8 @@ type Behaviour struct {
 	// ClosePct is the chance, per request, of closing the connection instead
 	// of responding, after storing.
 	ClosePct int `json:"close_pct"`
+	// ThrottleMaxMs bounds the ThrottleMillis drawn for each response.
+	ThrottleMaxMs int `json:"throttle_max_ms,omitempty"`
 }
 
 // Control is the whole steering state the driver writes for the agents.

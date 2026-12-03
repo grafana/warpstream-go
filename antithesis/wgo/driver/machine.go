@@ -31,6 +31,10 @@ type machine struct {
 	syncInFlight atomic.Int64
 	ending       atomic.Bool
 
+	// restartMu is held from a restart's start until its new client is
+	// current, so the eventually never sees a swap partway through.
+	restartMu sync.Mutex
+
 	mu          sync.Mutex
 	lastRestart time.Time
 	lastMeta    time.Time
@@ -237,6 +241,18 @@ func (mc *machine) RuleRestartClient(tc hegel.TestCase) {
 	}
 	mc.lastRestart = time.Now()
 	mc.mu.Unlock()
+	if !mc.restartMu.TryLock() {
+		return
+	}
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			mc.restartMu.Unlock()
+		}
+	}()
+	if mc.ending.Load() {
+		return
+	}
 
 	cfg := drawConfig(tc)
 	// Closing first lets rules keep producing to the closing client until the
@@ -259,7 +275,11 @@ func (mc *machine) RuleRestartClient(tc hegel.TestCase) {
 	log.Printf("client %d: %s (close first: %t)", gen, cfg, closeFirst)
 	if closeFirst {
 		go mc.closeClient(mc.client())
-		time.AfterFunc(swapAfter, func() { mc.cur.Store(next) })
+		unlocked = true
+		time.AfterFunc(swapAfter, func() {
+			mc.cur.Store(next)
+			mc.restartMu.Unlock()
+		})
 		return
 	}
 	old := mc.cur.Swap(next)
@@ -351,6 +371,7 @@ func (mc *machine) InvariantNothingOverdue(tc hegel.TestCase) {
 func (mc *machine) runEventually() {
 	mc.eventually.Do(func() {
 		mc.ending.Store(true)
+		mc.restartMu.Lock()
 		eventually(mc)
 	})
 }

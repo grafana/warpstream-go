@@ -381,6 +381,9 @@ func (a *agent) produce(req *kmsg.ProduceRequest) (kmsg.Response, bool) {
 		return nil, true
 	}
 
+	if b.ThrottleMaxMs > 0 {
+		resp.ThrottleMillis = int32(between(0, b.ThrottleMaxMs))
+	}
 	byTopic := map[string]int{}
 	for _, o := range outcomes {
 		if o.omit {

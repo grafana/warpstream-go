@@ -218,7 +218,7 @@ func waitForAgents(seeds []string) {
 // acknowledged, so setup completes only once the system serves produces.
 func waitForProduce(mc *machine) {
 	for attempt := 1; ; attempt++ {
-		ok, errs := produceEveryPartition(mc, 10*time.Second)
+		ok, errs := produceEveryPartition(mc, mc.client(), 10*time.Second)
 		if ok {
 			return
 		}
@@ -231,8 +231,7 @@ func waitForProduce(mc *machine) {
 // produceEveryPartition produces one fixed record to every partition the
 // agents serve, and reports whether all were acknowledged, with the distinct
 // errors of those that weren't.
-func produceEveryPartition(mc *machine, timeout time.Duration) (bool, []string) {
-	h := mc.client()
+func produceEveryPartition(mc *machine, h *clientHandle, timeout time.Duration) (bool, []string) {
 	var (
 		ops     []*op
 		records []*kgo.Record
@@ -320,7 +319,7 @@ func eventually(mc *machine) {
 		errs   []string
 	)
 	for attempt := 0; attempt < 12 && !served; attempt++ {
-		served, errs = produceEveryPartition(mc, h.cfg.resolveBound())
+		served, errs = produceEveryPartition(mc, h, h.cfg.resolveBound())
 		if !served {
 			time.Sleep(5 * time.Second)
 		}
@@ -329,22 +328,34 @@ func eventually(mc *machine) {
 
 	// Agents demoted during the faults stay demoted until their errors age out
 	// of the stats window. Producing keeps probes going so they can recover.
+	// The demoted-agents gauge reads 0 while demotion is suppressed, so a clean
+	// state also needs no suppression.
+	demotion := func() (demoted, suppressed float64) {
+		for k, v := range h.metrics("demoter_demoted_agents", "demoter_demotion_suppressed") {
+			if strings.HasPrefix(k, "warpstream_demoter_demotion_suppressed") {
+				suppressed += v
+			} else {
+				demoted += v
+			}
+		}
+		return demoted, suppressed
+	}
 	restoreDeadline := time.Now().Add(150 * time.Second)
-	demoted := h.metrics("demoter_demoted_agents")["warpstream_demoter_demoted_agents"]
-	for served && demoted > 0 && time.Now().Before(restoreDeadline) {
+	demoted, suppressed := demotion()
+	for served && demoted+suppressed > 0 && time.Now().Before(restoreDeadline) {
 		time.Sleep(2 * time.Second)
-		_, _ = produceEveryPartition(mc, h.cfg.resolveBound())
-		demoted = h.metrics("demoter_demoted_agents")["warpstream_demoter_demoted_agents"]
+		_, _ = produceEveryPartition(mc, h, h.cfg.resolveBound())
+		demoted, suppressed = demotion()
 	}
 	if served {
-		assert.Always(demoted == 0, "demoted agents are restored once faults stop", map[string]any{
-			"demoted": demoted, "client": h.gen, "config": h.cfg.String(), "metrics": h.metrics("demoter"),
+		assert.Always(demoted+suppressed == 0, "demoted agents are restored once faults stop", map[string]any{
+			"demoted": demoted, "suppressed": suppressed, "client": h.gen, "config": h.cfg.String(), "metrics": h.metrics("demoter"),
 		})
 	}
 
 	// With no agent demoted, one agent failing every request must not fail a
 	// produce: the cascade after a primary failure always tries another agent.
-	if served && demoted == 0 && h.cfg.maxHedgeAgents >= 2 {
+	if served && demoted+suppressed == 0 && h.cfg.maxHedgeAgents >= 2 {
 		bad := mc.ctl.agents[random.GetRandom()%uint64(len(mc.ctl.agents))]
 		b := proto.Behaviour{Name: "broken"}
 		switch random.GetRandom() % 3 {
@@ -358,7 +369,7 @@ func eventually(mc *machine) {
 		b.StoreOnError = random.GetRandom()%2 == 0
 		before := h.metrics("demoter", "failed_total", "hedge_candidates")
 		mc.ctl.force(bad, b)
-		ok, errs := produceEveryPartition(mc, h.cfg.resolveBound())
+		ok, errs := produceEveryPartition(mc, h, h.cfg.resolveBound())
 		details := map[string]any{
 			"agent": bad, "behaviour": b, "client": h.gen, "config": h.cfg.String(), "errors": errs,
 			"metrics_before": before, "metrics_after": h.metrics("demoter", "failed_total", "hedge_candidates"),

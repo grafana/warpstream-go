@@ -104,8 +104,11 @@ var (
 // drawBehaviour draws how one agent should misbehave.
 func drawBehaviour(tc hegel.TestCase) proto.Behaviour {
 	b := proto.Healthy()
-	switch hegel.Draw(tc, hegel.Integers(0, 9)) {
+	switch hegel.Draw(tc, hegel.Integers(0, 10)) {
 	case 0, 1:
+	case 10:
+		b.Name = "throttling"
+		b.ThrottleMaxMs = hegel.Draw(tc, hegel.Integers(100, 10000))
 	case 2:
 		b.Name = "slow"
 		b.LatencyMinMs = hegel.Draw(tc, hegel.Integers(100, 800))
