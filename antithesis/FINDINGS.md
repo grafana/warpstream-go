@@ -88,7 +88,8 @@ decision for the maintainers.
 | `f4fb273bb840b9af25fb5fd7d55b3fca-67-43` | 48 (cancelled at 38) | record reuse after completion; one broken agent after faults stop; buffer counts after `Close`; sparse Metadata and hidden topics | finding 4 (a check stricter than the design); everything else passed |
 | `9289994f1a8fe0d887bb2a5fdc0de2d3-67-43` | 48 (cancelled) | demoter fix; flush-coverage assertion; wait for demotions before breaking an agent | the broken-agent check still failed: a client restart could swap the client partway through the eventually, and the demoted gauge reads 0 while demotion is suppressed (workload bugs, fixed) |
 | `126969676e31fea29d54caaab9e5c47a-67-43` | 48 (cancelled) | eventually holds one client; restored means not demoted and not suppressed; throttling agents; goroutine-leak check | finding 3 (4 counterexamples); 1 more from judging recovery before fault-period errors aged out of the stats window (workload, fixed) |
-| `fa183173cb3d037a06530ef865000bd6-67-43` | 48 | cancellation fix; recovery judged after a full stats window | in progress |
+| `fa183173cb3d037a06530ef865000bd6-67-43` | 48 | cancellation fix; recovery judged after a full stats window | nothing failed; the broken-agent check passed in about 1,800 eventuallys; no driver crashes or panics |
+| `edec1f9a2155b597892acecc52c3a63e-67-43` | 72 | stalled agent hedged around once faults stop | in progress |
 
 ## Notes
 

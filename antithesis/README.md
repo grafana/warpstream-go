@@ -65,7 +65,9 @@ In the driver:
 - Once faults stop (the eventually): agents serve again, every produce resolves,
   every partition accepts produces, demoted agents are restored, then with one
   agent broken (retriable errors, omitted partitions or dropped connections)
-  every partition still accepts produces when `MaxHedgeAgents >= 2`, the client
+  every partition still accepts produces when `MaxHedgeAgents >= 2`, and with one
+  agent stalled every partition is hedged around when `MinHedgeDelay` leaves room
+  inside `WriteTimeout`; then the client
   closes, its buffered record and byte counts are zero, and no `wgo` or franz-go
   goroutine outlives `Close`.
 
