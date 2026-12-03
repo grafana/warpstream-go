@@ -375,7 +375,15 @@ func (c *WarpstreamClient) flushBatch(ctx context.Context, nodeID int32, partiti
 
 	flushCtx, cancel := context.WithTimeout(ctx, c.cfg.WriteTimeout)
 	defer cancel()
-	return c.hedger.ProduceSync(flushCtx, nodeID, encoded)
+	res := c.hedger.ProduceSync(flushCtx, nodeID, encoded)
+	// A partition missing from a response reads as success to recordErrFromResult.
+	if res.resp != nil {
+		missing, found := firstMissingProducePartition(res.resp, unrouteEncodedTopicPartitionRecords(encoded))
+		assert.Always(!found, "a flush result reports every partition it sent", map[string]any{
+			"node_id": nodeID, "topic": missing.topic, "partition": missing.partition,
+		})
+	}
+	return res
 }
 
 // BufferedProduceBytes returns the bytes of all records awaiting ack.
