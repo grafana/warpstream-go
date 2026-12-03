@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -119,6 +120,34 @@ func main() {
 		hegel.WithDatabase(""),
 		hegel.SuppressHealthCheck(hegel.AllHealthChecks()...),
 	)
+}
+
+// clientGoroutines counts goroutines running wgo or franz-go client code, with
+// the first few stacks.
+func clientGoroutines() (int, []string) {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	var (
+		count  int
+		stacks []string
+	)
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if !strings.Contains(g, "warpstream-go/pkg/wgo.") && !strings.Contains(g, "franz-go/pkg/kgo.") {
+			continue
+		}
+		count++
+		if len(stacks) < 5 {
+			stacks = append(stacks, g[:min(len(g), 1500)])
+		}
+	}
+	return count, stacks
 }
 
 func envOr(key, def string) string {
@@ -353,6 +382,13 @@ func eventually(mc *machine) {
 		assert.Always(records == 0 && bytes == 0, "buffered record and byte counts return to zero once the client closes", map[string]any{
 			"records": records, "bytes": bytes, "client": h.gen,
 		})
+		mc.waitClosing(h.cfg.resolveBound())
+		leaked, stacks := clientGoroutines()
+		for deadline := time.Now().Add(h.cfg.resolveBound()); leaked > 0 && time.Now().Before(deadline); {
+			time.Sleep(500 * time.Millisecond)
+			leaked, stacks = clientGoroutines()
+		}
+		assert.Always(leaked == 0, "no client goroutine outlives Close", map[string]any{"goroutines": leaked, "stacks": stacks})
 	case <-time.After(h.cfg.resolveBound()):
 		assert.Always(false, "the client closes once faults stop", map[string]any{"client": h.gen})
 	}

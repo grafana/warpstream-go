@@ -310,6 +310,18 @@ func (mc *machine) closeClient(h *clientHandle) {
 	log.Printf("client %d closed in %s", h.gen, time.Since(start))
 }
 
+// waitClosing waits up to d for every client being closed to finish closing.
+func (mc *machine) waitClosing(d time.Duration) {
+	for deadline := time.Now().Add(d); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		mc.mu.Lock()
+		n := len(mc.closing)
+		mc.mu.Unlock()
+		if n == 0 {
+			return
+		}
+	}
+}
+
 // RuleEventually rarely ends the timeline with the eventually checks.
 func (mc *machine) RuleEventually(tc hegel.TestCase) {
 	if mc.eventuallyDisabled || !hegel.Draw(tc, hegel.WeightedBooleans(0.001)) {
