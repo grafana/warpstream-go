@@ -340,9 +340,11 @@ func eventually(mc *machine) {
 		}
 		return demoted, suppressed
 	}
-	restoreDeadline := time.Now().Add(150 * time.Second)
+	// Errors from the faults count until they age out of the 60s stats window,
+	// so keep traffic flowing for a window and a bucket before judging.
+	restoreStart := time.Now()
 	demoted, suppressed := demotion()
-	for served && demoted+suppressed > 0 && time.Now().Before(restoreDeadline) {
+	for served && (time.Since(restoreStart) < 70*time.Second || demoted+suppressed > 0) && time.Since(restoreStart) < 150*time.Second {
 		time.Sleep(2 * time.Second)
 		_, _ = produceEveryPartition(mc, h, h.cfg.resolveBound())
 		demoted, suppressed = demotion()
