@@ -67,7 +67,7 @@ In the driver:
   agent broken (retriable errors, omitted partitions or dropped connections)
   every partition still accepts produces when `MaxHedgeAgents >= 2`, and with one
   agent stalled every partition is hedged around when `MinHedgeDelay` leaves room
-  inside `WriteTimeout`; then the client
+  inside `WriteTimeout` and `SlowMultiplier >= 1.5`; then the client
   closes, its buffered record and byte counts are zero, and no `wgo` or franz-go
   goroutine outlives `Close`.
 
