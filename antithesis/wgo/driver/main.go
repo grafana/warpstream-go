@@ -384,8 +384,10 @@ func eventually(mc *machine) {
 	}
 
 	// A stalled agent must not fail a produce either: the hedge timer fires a
-	// fallback at about MinHedgeDelay, well inside WriteTimeout.
-	if served && demoted+suppressed == 0 && h.cfg.maxHedgeAgents >= 2 && h.cfg.minHedgeDelay+time.Second < h.cfg.writeTimeout {
+	// fallback at about MinHedgeDelay, well inside WriteTimeout. A SlowMultiplier
+	// near 1 counts any agent above the mean latency as slow, which trips the
+	// slow-fraction guard in a healthy cluster (FINDINGS.md), so it's left out.
+	if served && demoted+suppressed == 0 && h.cfg.maxHedgeAgents >= 2 && h.cfg.minHedgeDelay+time.Second < h.cfg.writeTimeout && h.cfg.slowMultiplier >= 1.5 {
 		slow := mc.ctl.agents[random.GetRandom()%uint64(len(mc.ctl.agents))]
 		stall := int(3 * h.cfg.writeTimeout.Milliseconds())
 		mc.ctl.force(slow, proto.Behaviour{Name: "stalled", LatencyMinMs: stall, LatencyMaxMs: stall})

@@ -79,6 +79,24 @@ agents are restored once faults stop"). Whether a cascade should fall back to
 demoted agents once healthy candidates run out, rather than fail, is a design
 decision for the maintainers.
 
+## 5. Config question: `SlowMultiplier` 1.0 keeps hedging suppressed in a healthy cluster (not changed)
+
+Found by Antithesis in run `edec1f9a2155b597892acecc52c3a63e-67-43`: "with one
+agent stalled, every partition still accepts produces through a hedge" failed
+115 times, all for one client config: `SlowMultiplier=1.0`,
+`MaxSlowFraction=0.44`. Each failure shows
+`warpstream_hedge_attempts_suppressed_total{reason="slow_fraction_exceeded"}`
+rising and the stalled primary running out the `WriteTimeout`.
+
+`ClusterStats` takes the baseline as the mean of per-agent average latencies and
+counts an agent as slow above `baseline * SlowMultiplier`. `Validate` accepts
+`SlowMultiplier >= 1`; at exactly 1, any agent above the mean is "slow", so in a
+healthy cluster the slow fraction sits around 0.25 to 0.5 and any
+`MaxSlowFraction` below that keeps proactive hedging off permanently. Options
+for the maintainers: require `SlowMultiplier > 1` (or a larger floor), document
+the interaction, or compare against a median. The workload now checks the
+stalled-agent guarantee only for `SlowMultiplier >= 1.5`.
+
 ## Runs
 
 | Run | Compute hours | Workload change | Result |
