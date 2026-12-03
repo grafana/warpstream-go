@@ -46,6 +46,9 @@ type op struct {
 	// preCanceled is whether the record was produced with an already-canceled
 	// context, so it must never be dispatched.
 	preCanceled bool
+	// cancelable is whether the record's context can be canceled after the
+	// call, which detaches the caller without completing the produce.
+	cancelable bool
 	// returnedAt is when the Produce call returned; zero until then.
 	returnedAt time.Time
 	// copies is how many times the record appears in its ProduceSync call.
@@ -240,6 +243,8 @@ func (m *model) complete(o *op, rec *kgo.Record, err error) {
 		})
 	}
 
+	defer m.reuse(o, err)
+
 	if err == nil {
 		m.acked.Add(1)
 		assert.Sometimes(true, "a produce is acknowledged", nil)
@@ -294,6 +299,31 @@ func (m *model) complete(o *op, rec *kgo.Record, err error) {
 		m.rejected[o.spec.ID] = now
 		m.mu.Unlock()
 	}
+}
+
+// reuse overwrites a completed record in place, as a caller that pools records
+// may. The client must have captured everything it sends by completion, so a
+// copy stored afterwards that carries these bytes fails its checksum. An
+// outcome caused by a context cancel is not a completion.
+func (m *model) reuse(o *op, err error) {
+	if o.cancelable && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return
+	}
+	r := o.rec
+	for i := range r.Key {
+		r.Key[i] ^= 0xa5
+	}
+	for i := range r.Value {
+		r.Value[i] ^= 0xa5
+	}
+	for _, h := range r.Headers {
+		for i := range h.Value {
+			h.Value[i] ^= 0xa5
+		}
+	}
+	r.Topic = "reused"
+	r.Partition = -7
+	r.Timestamp = time.UnixMilli(7)
 }
 
 // checkOverdue asserts no record has stayed unresolved past its bound. Each

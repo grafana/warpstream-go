@@ -217,8 +217,12 @@ type Control struct {
 	// NoLeader partitions are reported with Leader -1.
 	NoLeader []TP `json:"no_leader,omitempty"`
 	// StaleLeader partitions are reported with a leader missing from the broker list.
-	StaleLeader []TP                `json:"stale_leader,omitempty"`
-	Agents      map[int32]Behaviour `json:"agents"`
+	StaleLeader []TP `json:"stale_leader,omitempty"`
+	// Hidden partitions are left out of Metadata, as in a sparse response.
+	Hidden []TP `json:"hidden,omitempty"`
+	// HiddenTopics are left out of Metadata entirely.
+	HiddenTopics []string            `json:"hidden_topics,omitempty"`
+	Agents       map[int32]Behaviour `json:"agents"`
 }
 
 // Healthy is the behaviour of an agent with nothing wrong.

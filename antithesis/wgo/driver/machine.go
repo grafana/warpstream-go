@@ -79,6 +79,7 @@ func (mc *machine) RuleProduce(tc hegel.TestCase) {
 		o := mc.newRecord(tc, h, "produce")
 		ctx, mode := drawCtx(tc)
 		o.preCanceled = mode == ctxPreCanceled
+		o.cancelable = mode == ctxCancelLater
 		o.sentAt = time.Now()
 		mc.m.register(o)
 		h.c.Produce(ctx, o.rec, func(r *kgo.Record, err error) { mc.m.complete(o, r, err) })
@@ -116,6 +117,7 @@ func (mc *machine) RuleProduceSync(tc hegel.TestCase) {
 		records[i] = o.rec
 		if i < n {
 			o.preCanceled = mode == ctxPreCanceled
+			o.cancelable = mode == ctxCancelLater
 			o.sentAt = now
 			mc.m.register(o)
 		}

@@ -59,8 +59,9 @@ func (ct *controller) heal() {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
 	ct.frozen = true
-	grown := ct.grownLocked()
+	grown, seq := ct.grownLocked(), ct.c.Seq
 	ct.c = proto.DefaultControl(ct.agents)
+	ct.c.Seq = seq
 	for i := range ct.c.Topics {
 		if ct.c.Topics[i].Name == proto.GrowTopic {
 			ct.c.Topics[i].Partitions = grown
@@ -148,7 +149,7 @@ func drawBehaviour(tc hegel.TestCase) proto.Behaviour {
 
 // changeMetadata draws one change to what Metadata reports.
 func (ct *controller) changeMetadata(tc hegel.TestCase) {
-	kind := hegel.Draw(tc, hegel.Integers(0, 8))
+	kind := hegel.Draw(tc, hegel.Integers(0, 11))
 	pickTP := func() proto.TP {
 		if hegel.Draw(tc, hegel.Booleans()) {
 			return proto.TP{Topic: proto.MainTopic, Partition: hegel.Draw(tc, hegel.Integers(int32(0), proto.MainPartitions-1))}
@@ -161,7 +162,7 @@ func (ct *controller) changeMetadata(tc hegel.TestCase) {
 		perm   []int
 	)
 	switch kind {
-	case 2, 3:
+	case 2, 3, 9:
 		tp = pickTP()
 	case 0:
 		victim = ct.agents[hegel.Draw(tc, hegel.Integers(0, len(ct.agents)-1))]
@@ -215,6 +216,21 @@ func (ct *controller) changeMetadata(tc hegel.TestCase) {
 				}
 			}
 			return ""
+		case 9:
+			if len(c.Hidden) >= 8 {
+				return ""
+			}
+			c.Hidden = append(slices.Clone(c.Hidden), tp)
+			return "partition left out of Metadata"
+		case 10:
+			if slices.Contains(c.HiddenTopics, proto.GrowTopic) {
+				return ""
+			}
+			c.HiddenTopics = append(slices.Clone(c.HiddenTopics), proto.GrowTopic)
+			return "grow topic left out of Metadata"
+		case 11:
+			c.Hidden, c.HiddenTopics = nil, nil
+			return "Metadata lists every partition again"
 		case 7:
 			for i := range c.Topics {
 				if c.Topics[i].Name == proto.GrowTopic {

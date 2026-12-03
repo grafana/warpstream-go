@@ -240,6 +240,14 @@ func (a *agent) metadata(req *kmsg.MetadataRequest) kmsg.Response {
 	for _, tp := range c.StaleLeader {
 		stale[tp] = true
 	}
+	hidden := map[proto.TP]bool{}
+	for _, tp := range c.Hidden {
+		hidden[tp] = true
+	}
+	hiddenTopic := map[string]bool{}
+	for _, t := range c.HiddenTopics {
+		hiddenTopic[t] = true
+	}
 	describe := func(t proto.TopicSpec) kmsg.MetadataResponseTopic {
 		name := t.Name
 		out := kmsg.MetadataResponseTopic{Topic: &name, TopicID: proto.TopicID(t.Name), ErrorCode: t.ErrorCode}
@@ -248,6 +256,9 @@ func (a *agent) metadata(req *kmsg.MetadataRequest) kmsg.Response {
 		}
 		for p := int32(0); p < t.Partitions; p++ {
 			tp := proto.TP{Topic: t.Name, Partition: p}
+			if hidden[tp] {
+				continue
+			}
 			leader := proto.LeaderFor(t.Name, p, c.Advertised)
 			switch {
 			case noLeader[tp]:
@@ -264,7 +275,9 @@ func (a *agent) metadata(req *kmsg.MetadataRequest) kmsg.Response {
 
 	if req.Topics == nil {
 		for _, t := range c.Topics {
-			resp.Topics = append(resp.Topics, describe(t))
+			if !hiddenTopic[t.Name] {
+				resp.Topics = append(resp.Topics, describe(t))
+			}
 		}
 		return resp
 	}
@@ -272,7 +285,7 @@ func (a *agent) metadata(req *kmsg.MetadataRequest) kmsg.Response {
 		if rt.Topic == nil {
 			continue
 		}
-		if t, ok := c.Topic(*rt.Topic); ok {
+		if t, ok := c.Topic(*rt.Topic); ok && !hiddenTopic[t.Name] {
 			resp.Topics = append(resp.Topics, describe(t))
 			continue
 		}
