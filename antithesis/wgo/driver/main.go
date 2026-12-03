@@ -189,18 +189,20 @@ func waitForAgents(seeds []string) {
 // acknowledged, so setup completes only once the system serves produces.
 func waitForProduce(mc *machine) {
 	for attempt := 1; ; attempt++ {
-		ok := produceEveryPartition(mc, 10*time.Second)
+		ok, errs := produceEveryPartition(mc, 10*time.Second)
 		if ok {
 			return
 		}
+		log.Printf("setup produce errors: %v", errs)
 		log.Printf("setup produce attempt %d not fully acknowledged", attempt)
 		time.Sleep(time.Second)
 	}
 }
 
 // produceEveryPartition produces one fixed record to every partition the
-// agents serve, and reports whether all were acknowledged.
-func produceEveryPartition(mc *machine, timeout time.Duration) bool {
+// agents serve, and reports whether all were acknowledged, with the distinct
+// errors of those that weren't.
+func produceEveryPartition(mc *machine, timeout time.Duration) (bool, []string) {
 	h := mc.client()
 	var (
 		ops     []*op
@@ -225,13 +227,18 @@ func produceEveryPartition(mc *machine, timeout time.Duration) bool {
 	defer cancel()
 	results := h.c.ProduceSync(ctx, records)
 	ok := true
+	var errs []string
 	for i, res := range results {
 		mc.m.complete(ops[i], res.Record, res.Err)
 		if res.Err != nil {
 			ok = false
+			msg := fmt.Sprintf("%s/%d: %v", ops[i].spec.Topic, ops[i].spec.Partition, res.Err)
+			if len(errs) < 8 {
+				errs = append(errs, msg)
+			}
 		}
 	}
-	return ok
+	return ok, errs
 }
 
 // eventually stops faults, heals the agents, and checks the client recovers:
@@ -279,18 +286,36 @@ func eventually(mc *machine) {
 	n, sample := mc.m.outstandingSummary(10)
 	assert.Always(n == 0, "every produce resolves once faults stop", map[string]any{"outstanding": n, "sample": sample})
 
-	served := false
+	var (
+		served bool
+		errs   []string
+	)
 	for attempt := 0; attempt < 12 && !served; attempt++ {
-		served = produceEveryPartition(mc, h.cfg.resolveBound())
+		served, errs = produceEveryPartition(mc, h.cfg.resolveBound())
 		if !served {
 			time.Sleep(5 * time.Second)
 		}
 	}
-	assert.Always(served, "every partition accepts produces once faults stop", map[string]any{"client": h.gen, "config": h.cfg.String()})
+	assert.Always(served, "every partition accepts produces once faults stop", map[string]any{"client": h.gen, "config": h.cfg.String(), "errors": errs})
 
-	// One agent failing every request must not fail a produce: the cascade
-	// after a primary failure always tries another agent.
-	if served && h.cfg.maxHedgeAgents >= 2 {
+	// Agents demoted during the faults stay demoted until their errors age out
+	// of the stats window. Producing keeps probes going so they can recover.
+	restoreDeadline := time.Now().Add(150 * time.Second)
+	demoted := h.metrics("demoter_demoted_agents")["warpstream_demoter_demoted_agents"]
+	for served && demoted > 0 && time.Now().Before(restoreDeadline) {
+		time.Sleep(2 * time.Second)
+		_, _ = produceEveryPartition(mc, h.cfg.resolveBound())
+		demoted = h.metrics("demoter_demoted_agents")["warpstream_demoter_demoted_agents"]
+	}
+	if served {
+		assert.Always(demoted == 0, "demoted agents are restored once faults stop", map[string]any{
+			"demoted": demoted, "client": h.gen, "config": h.cfg.String(), "metrics": h.metrics("demoter"),
+		})
+	}
+
+	// With no agent demoted, one agent failing every request must not fail a
+	// produce: the cascade after a primary failure always tries another agent.
+	if served && demoted == 0 && h.cfg.maxHedgeAgents >= 2 {
 		bad := mc.ctl.agents[random.GetRandom()%uint64(len(mc.ctl.agents))]
 		b := proto.Behaviour{Name: "broken"}
 		switch random.GetRandom() % 3 {
@@ -302,11 +327,17 @@ func eventually(mc *machine) {
 			b.ClosePct = 100
 		}
 		b.StoreOnError = random.GetRandom()%2 == 0
+		before := h.metrics("demoter", "failed_total", "hedge_candidates")
 		mc.ctl.force(bad, b)
-		ok := produceEveryPartition(mc, h.cfg.resolveBound())
-		assert.Always(ok, "with one agent broken, every partition still accepts produces", map[string]any{
-			"agent": bad, "behaviour": b, "client": h.gen, "config": h.cfg.String(),
-		})
+		ok, errs := produceEveryPartition(mc, h.cfg.resolveBound())
+		details := map[string]any{
+			"agent": bad, "behaviour": b, "client": h.gen, "config": h.cfg.String(), "errors": errs,
+			"metrics_before": before, "metrics_after": h.metrics("demoter", "failed_total", "hedge_candidates"),
+		}
+		if !ok {
+			log.Printf("eventually: with agent %d %s: %v", bad, b.Name, details)
+		}
+		assert.Always(ok, "with one agent broken, every partition still accepts produces", details)
 		mc.ctl.force(bad, proto.Healthy())
 	}
 

@@ -75,7 +75,46 @@ type clientHandle struct {
 	gen    int
 	cfg    clientConfig
 	c      *wgo.WarpstreamClient
+	reg    *prometheus.Registry
 	closed atomic.Bool
+}
+
+// metrics returns the client's warpstream_ metrics whose names contain one of
+// substrs, keyed by name and labels.
+func (h *clientHandle) metrics(substrs ...string) map[string]float64 {
+	out := map[string]float64{}
+	families, err := h.reg.Gather()
+	if err != nil {
+		return out
+	}
+	for _, f := range families {
+		match := false
+		for _, s := range substrs {
+			match = match || strings.Contains(f.GetName(), s)
+		}
+		if !match {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			key := f.GetName()
+			for _, l := range m.GetLabel() {
+				key += "," + l.GetName() + "=" + l.GetValue()
+			}
+			var v float64
+			switch {
+			case m.GetCounter() != nil:
+				v = m.GetCounter().GetValue()
+			case m.GetGauge() != nil:
+				v = m.GetGauge().GetValue()
+			default:
+				continue
+			}
+			if v != 0 {
+				out[key] = v
+			}
+		}
+	}
+	return out
 }
 
 // quietLogger drops franz-go's per-connection warnings, which repeat for every
@@ -151,11 +190,12 @@ func newClientHandle(gen int, cfg clientConfig, seeds []string, m *model) (*clie
 	logger := quietLogger{kgo.BasicLogger(os.Stdout, kgo.LogLevelWarn, func() string {
 		return time.Now().UTC().Format("15:04:05.000000") + " client" + strconv.Itoa(gen) + " "
 	})}
-	c, err := wgo.NewWarpstreamClient(logger, prometheus.NewRegistry(), opts...)
+	reg := prometheus.NewRegistry()
+	c, err := wgo.NewWarpstreamClient(logger, reg, opts...)
 	if err != nil {
 		return nil, err
 	}
-	return &clientHandle{gen: gen, cfg: cfg, c: c}, nil
+	return &clientHandle{gen: gen, cfg: cfg, c: c, reg: reg}, nil
 }
 
 // Copies of the client's admission estimate: a record whose standalone

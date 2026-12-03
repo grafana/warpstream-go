@@ -14,6 +14,53 @@ Fix: `newKgoClient` lowers franz-go's min age to the refresh interval when it is
 shorter than 5s (and keeps both at or above franz-go's 10ms floor). Test:
 `TestNewWarpstreamClient_ShortMetadataRefreshInterval`.
 
+## 2. A demoted agent that fails open stays counted as demoted, on the relaxed gate (fixed)
+
+Found while designing the "demoted agents are restored once faults stop" check,
+by reading `Demoter.isDemoted`; reproduced in a unit test.
+
+When a demoted agent's traffic thins out below the two-filled-bucket gate,
+`AgentStats` returns no data and `isDemoted` fails open (routes it as healthy),
+as the README describes, but it left the agent's `lastDemotedProbe` entry in
+place. So `warpstream_demoter_demoted_agents` kept counting an agent that routing
+treated as healthy, and the agent stayed on the relaxed one-request demotion
+gate: as soon as two requests landed in the window, a single error demoted it
+again, skipping the volume-adaptive minimum that protects healthy agents.
+
+Fix: a demoted agent without qualifying stats goes through the restore
+transition (entry cleared, `restored` counted). Test:
+`TestDemoter_FailOpenClearsDemotion`. README updated.
+
+## 3. Design question: demoted agents are never last-resort fallbacks (not changed)
+
+Found by Antithesis in run `f4fb273bb840b9af25fb5fd7d55b3fca-67-43`: property
+"with one agent broken, every partition still accepts produces" failed in about
+120 of 2,200 eventuallys.
+
+The Demoter drops demoted agents from the candidate list entirely, fallbacks
+included (`TestDemoter_Candidates`: "demoted agents in non-primary positions are
+filtered out"). Right after an incident, agents that were faulty stay demoted
+until their errors age out of the 60s window, even when they have recovered. If
+the one remaining non-demoted candidate then fails, the cascade has no alternate
+(`produceStopNoAlternate`) and the record fails within one linger, although
+`MaxHedgeAgents` allows more attempts and the demoted agents would have
+succeeded. Every counterexample had `MaxFaultyFraction` >= 0.8, which is what
+lets most of the pool be demoted at once (the workload draws it from 0.1 to 1).
+
+This matches the documented design, so the workload now waits for demotions to
+clear before breaking an agent, and checks that recovery separately ("demoted
+agents are restored once faults stop"). Whether a cascade should fall back to
+demoted agents once healthy candidates run out, rather than fail, is a design
+decision for the maintainers.
+
+## Runs
+
+| Run | Compute hours | Workload change | Result |
+| --- | --- | --- | --- |
+| `e8569c4d55d859d5ec34a306a92ab9e8-67-43` | 12 | first run | no client property failed; `Logging output was limited` failed (franz-go dial warnings while agents were down; now filtered) |
+| `f2f4b1b1226f77b5143407324f295145-67-43` | 24 | agents store failed/omitted/dropped partitions only on `StoreOnError`; hedge-budget, `Produce` return-time and rejected-timestamp checks | nothing failed |
+| `f4fb273bb840b9af25fb5fd7d55b3fca-67-43` | 48 | record reuse after completion; one broken agent after faults stop; buffer counts after `Close`; sparse Metadata and hidden topics | finding 3 (a check stricter than the design); everything else passed |
+
 ## Notes
 
 - The per-agent stats window (`AverageAgentStatsTracker`) buckets by wall-clock
