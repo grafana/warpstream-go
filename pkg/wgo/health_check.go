@@ -19,6 +19,8 @@ import "errors"
 type HealthCheckConfig struct {
 	// SlowMultiplier marks an agent as slow when its window-average
 	// latency exceeds the cluster baseline by this factor. Must be >= 1.
+	// Near 1, agents just above the mean count as slow, which can trip
+	// MaxSlowFraction in a healthy cluster and suppress hedging.
 	SlowMultiplier float64
 
 	// MaxSlowFraction suppresses slow-based action when this fraction

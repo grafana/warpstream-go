@@ -84,7 +84,7 @@ Before accepting a primary response, the Hedger checks that it includes every re
 The hedge decision is **data-driven**, not unconditional. The Hedger consults rolling per-agent latency and error stats (the same window the `Demoter` uses, so both components agree on "is agent X bad?"). When the primary looks unhealthy the hedge delay is the cluster's baseline latency, so the fallback fires quickly. When the primary looks healthy the delay is multiplied so we don't stampede the cluster during normal operation — but we still hedge, because tail-latency amplification (every application request fans out to all partitions; one slow primary stalls the whole request) is the dominant cost we're trying to avoid. Either way the computed delay is floored at the configured `MinHedgeDelay` (probes are the exception — they fire the fallback immediately with no delay).
 
 Two cluster-wide guard rails suppress hedging entirely:
-- **Slow-fraction guard.** Too many agents are slower than baseline → hedging would amplify the problem; back off.
+- **Slow-fraction guard.** Too many agents are slower than baseline → hedging would amplify the problem; back off. An agent is slow when its latency exceeds `SlowMultiplier` times the baseline, the mean of the per-agent latencies. At a `SlowMultiplier` of 1, any agent above the mean counts as slow, so in a healthy cluster about half the agents do and a `MaxSlowFraction` below that keeps hedging suppressed for good. Keep `SlowMultiplier` well above 1 (the default is 2).
 - **Faulty-fraction guard.** Too many agents are erroring → ditto.
 
 These guards make the client fail safely under correlated outages instead of multiplying produce traffic just when the cluster can least afford it.
@@ -93,7 +93,7 @@ These guards make the client fail safely under correlated outages instead of mul
 
 The `Demoter` wraps the routing strategy and adds a "skip demoted agents, occasionally probe them" policy. An agent crosses into the demoted set when its rolling error rate exceeds a configured absolute threshold (`FaultyThreshold`), gated by a volume-adaptive minimum request count so a fluke or two on a barely-used agent can't trip it. While demoted:
 
-- Most routing decisions skip the demoted agent to the next healthy candidate — no traffic, no further damage.
+- Most routing decisions skip the demoted agent to the next healthy candidate — no traffic, no further damage. Demoted agents are not fallbacks either: if the only non-demoted candidate fails, the produce fails rather than trying a demoted agent, even when `MaxHedgeAgents` allows more attempts. Right after an incident that includes agents that have since recovered, until their errors age out of the stats window (see below).
 - A small fraction of decisions (governed by a per-agent `ProbeInterval`) are routed back as **probes**: explicit hedge-eligible requests where we already expect the primary to fail, so the `Hedger` fires the fallback immediately with no delay.
 
 Demotion is driven only by error rate, not by latency — the `Hedger` already covers "slow but working" agents, so the Demoter only has to handle "really broken" ones. Two properties make error rate the safer demotion signal:

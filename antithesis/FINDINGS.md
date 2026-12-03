@@ -57,7 +57,7 @@ with "the broker connection has died"). README updated. `make simulation`
 results are unchanged; its latency is injected after kfake answers, so it never
 cancels a request still awaiting its response.
 
-## 4. Design question: demoted agents are never last-resort fallbacks (not changed)
+## 4. Design question: demoted agents are never last-resort fallbacks (kept, documented)
 
 Found by Antithesis in run `f4fb273bb840b9af25fb5fd7d55b3fca-67-43`: property
 "with one agent broken, every partition still accepts produces" failed in about
@@ -77,9 +77,9 @@ This matches the documented design, so the workload now waits for demotions to
 clear before breaking an agent, and checks that recovery separately ("demoted
 agents are restored once faults stop"). Whether a cascade should fall back to
 demoted agents once healthy candidates run out, rather than fail, is a design
-decision for the maintainers.
+decision for the maintainers; they kept the design, and the README now states it.
 
-## 5. Config question: `SlowMultiplier` 1.0 keeps hedging suppressed in a healthy cluster (not changed)
+## 5. Config question: `SlowMultiplier` 1.0 keeps hedging suppressed in a healthy cluster (documented)
 
 Found by Antithesis in run `edec1f9a2155b597892acecc52c3a63e-67-43`: "with one
 agent stalled, every partition still accepts produces through a hedge" failed
@@ -94,8 +94,9 @@ counts an agent as slow above `baseline * SlowMultiplier`. `Validate` accepts
 healthy cluster the slow fraction sits around 0.25 to 0.5 and any
 `MaxSlowFraction` below that keeps proactive hedging off permanently. Options
 for the maintainers: require `SlowMultiplier > 1` (or a larger floor), document
-the interaction, or compare against a median. The workload now checks the
-stalled-agent guarantee only for `SlowMultiplier >= 1.5`.
+the interaction, or compare against a median. The maintainers chose to document
+it (README and the `SlowMultiplier` docs). The workload checks the stalled-agent
+guarantee only for `SlowMultiplier >= 1.5`.
 
 ## Runs
 
