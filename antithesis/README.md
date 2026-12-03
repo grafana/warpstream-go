@@ -13,9 +13,10 @@ Tests the `wgo` client (`pkg/wgo`) under Antithesis fault injection.
   driver's store before acknowledging them. Agents misbehave as the driver's
   control file (`/control/control.json`, a shared volume) says: latency, stalls,
   retriable and non-retriable partition errors, partitions left out of the
-  response, dropped connections, stored-but-failed partitions, agents leaving
-  Metadata, partitions with no leader or a leader missing from the broker list,
-  partition growth, and topic-level errors. An agent stores a partition it
+  response, dropped connections, throttling, stored-but-failed partitions,
+  agents leaving Metadata, partitions with no leader or a leader missing from
+  the broker list, sparse Metadata and hidden topics, partition growth, and
+  topic-level errors. An agent stores a partition it
   answers with an error, omits, or drops only when its behaviour says so.
 - **`driver`** (`wgo/driver`): a [hegel](https://hegel.dev) state machine that
   runs the real `wgo` client in-process. It produces self-describing records
@@ -47,8 +48,14 @@ In the driver:
   `ProduceSync` returns one result per record, in input order, and a repeated
   pointer gets one outcome.
 - A record over `BatchMaxBytes` is rejected as too large; one within it isn't.
-  A record rejected before dispatch, or produced with an already-canceled
-  context, is never stored or acknowledged.
+  A record rejected before dispatch (too large, no agent, closed client), or
+  produced with an already-canceled context, is never stored or acknowledged,
+  and one rejected before routing keeps its unset timestamp.
+- A record reaches at most `MaxHedgeAgents` agents, each once per copy.
+- After an outcome is reported by completion, the driver overwrites the record
+  in place (key, value, headers, topic, partition, timestamp); no stored copy may
+  carry the overwritten bytes.
+- `Produce` returns without waiting on the network.
 - The produce hooks fire once each per record, the unbuffered hook before the
   outcome is reported.
 - No produce stays unresolved past linger plus `WriteTimeout` (plus slack), and
@@ -56,11 +63,23 @@ In the driver:
   `Produce` returned before it started.
 - A config that passes `Validate` builds a client.
 - Once faults stop (the eventually): agents serve again, every produce resolves,
-  every partition accepts produces, and the client closes.
+  every partition accepts produces, demoted agents are restored, then with one
+  agent broken (retriable errors, omitted partitions or dropped connections)
+  every partition still accepts produces when `MaxHedgeAgents >= 2`, the client
+  closes, its buffered record and byte counts are zero, and no `wgo` or franz-go
+  goroutine outlives `Close`.
 
-In the agents: they receive well-formed record batches. In `pkg/wgo`: exploration
-assertions on hedge races, cascades, probes, demotion, stand-in routing, merged
-hedge legs, split partitions, closed buffers, and refresh backoff.
+In the agents: they receive well-formed record batches. In `pkg/wgo`: every flush
+result reports each partition it sent, plus exploration assertions on hedge
+races, cascades, probes, demotion, stand-in routing, merged hedge legs, split
+partitions, closed buffers, and refresh backoff.
+
+A panic in the client ends the driver without failing a property. When
+triaging, check that every driver death follows the eventually:
+
+```sh
+snouty runs search RUN_ID 'filter(ev => (ev.output_text && ev.output_text.includes("eventually: ending the timeline")) || (ev.source && ev.source.name == "containers_meta" && ev.image && ev.image.includes("driver") && ev.event == "died")).fold((s, ev) => ev.event == "died" ? (s ? [[], s] : [[ev], s]) : [[], true], false)'
+```
 
 ### Build, run, launch
 

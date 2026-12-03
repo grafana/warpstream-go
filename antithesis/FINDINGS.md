@@ -59,7 +59,9 @@ decision for the maintainers.
 | --- | --- | --- | --- |
 | `e8569c4d55d859d5ec34a306a92ab9e8-67-43` | 12 | first run | no client property failed; `Logging output was limited` failed (franz-go dial warnings while agents were down; now filtered) |
 | `f2f4b1b1226f77b5143407324f295145-67-43` | 24 | agents store failed/omitted/dropped partitions only on `StoreOnError`; hedge-budget, `Produce` return-time and rejected-timestamp checks | nothing failed |
-| `f4fb273bb840b9af25fb5fd7d55b3fca-67-43` | 48 | record reuse after completion; one broken agent after faults stop; buffer counts after `Close`; sparse Metadata and hidden topics | finding 3 (a check stricter than the design); everything else passed |
+| `f4fb273bb840b9af25fb5fd7d55b3fca-67-43` | 48 (cancelled at 38) | record reuse after completion; one broken agent after faults stop; buffer counts after `Close`; sparse Metadata and hidden topics | finding 3 (a check stricter than the design); everything else passed |
+| `9289994f1a8fe0d887bb2a5fdc0de2d3-67-43` | 48 (cancelled) | demoter fix; flush-coverage assertion; wait for demotions before breaking an agent | the broken-agent check still failed: a client restart could swap the client partway through the eventually, and the demoted gauge reads 0 while demotion is suppressed (workload bugs, fixed) |
+| `126969676e31fea29d54caaab9e5c47a-67-43` | 48 | eventually holds one client; restored means not demoted and not suppressed; throttling agents; goroutine-leak check | in progress |
 
 ## Notes
 
