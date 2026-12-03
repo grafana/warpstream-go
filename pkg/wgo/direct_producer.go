@@ -84,8 +84,17 @@ func (s *KafkaDirectProducer) ProduceSync(ctx context.Context, target Agent, par
 	}
 	req.SetTimeout(int32(s.cfg.ProduceRequestTimeout.Milliseconds()))
 
-	attemptCtx, cancel := context.WithTimeout(ctx, s.cfg.ProduceRequestTimeout+s.cfg.ProduceRequestTimeoutOverhead)
+	// franz-go kills the connection, and every other request in flight on it,
+	// when a request's context is canceled before its response arrives. Only
+	// deadlines end an attempt, so a caller that stops waiting (a lost hedge
+	// race) doesn't fail other attempts to the same agent.
+	attemptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.ProduceRequestTimeout+s.cfg.ProduceRequestTimeoutOverhead)
 	defer cancel()
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancelDeadline context.CancelFunc
+		attemptCtx, cancelDeadline = context.WithDeadline(attemptCtx, deadline)
+		defer cancelDeadline()
+	}
 
 	agentState := agentStateLabel(target.State)
 	s.metrics.produceDirectRequestsTotal.WithLabelValues(agentState).Inc()

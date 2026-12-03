@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -406,6 +407,61 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 				warpstream_produce_direct_requests_failed_total{agent_state="healthy",reason="unknown_broker"} 1
 			`), "warpstream_produce_direct_requests_failed_total"))
 		})
+	})
+}
+
+// TestKafkaDirectProducer_CancelSparesOtherAttempts verifies that canceling one
+// attempt's context does not fail another attempt in flight to the same agent.
+// franz-go sends both on one produce connection and kills that connection when a
+// request is canceled while it awaits its response.
+func TestKafkaDirectProducer_CancelSparesOtherAttempts(t *testing.T) {
+	const topicName = "test-topic"
+
+	synctest.Test(t, func(t *testing.T) {
+		var vnet kfake.VirtualNetwork
+		cluster, clusterAddr := testkafka.CreateCluster(t, 1, topicName, testkafka.WithVirtualNetwork(&vnet))
+
+		// Hold the first produce on the agent until release closes. The second
+		// queues behind it on the same connection.
+		release := make(chan struct{})
+		var held atomic.Bool
+		cluster.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			if held.CompareAndSwap(false, true) {
+				cluster.SleepControl(func() { <-release })
+			}
+			return nil, nil, false
+		})
+
+		client, err := kgo.NewClient(kgo.SeedBrokers(clusterAddr), kgo.Dialer(vnet.DialContext))
+		require.NoError(t, err)
+		t.Cleanup(client.Close)
+		metaResp, err := client.Request(t.Context(), kmsg.NewPtrMetadataRequest())
+		require.NoError(t, err)
+		topicID := metaResp.(*kmsg.MetadataResponse).Topics[0].TopicID
+		producer := NewKafkaDirectProducer(client, func(string) ([16]byte, bool) { return topicID, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
+			ProduceRequestTimeout:         time.Minute,
+			ProduceRequestTimeoutOverhead: time.Second,
+		}, newMetrics(prometheus.NewPedanticRegistry()))
+
+		parts := func(v string) []encodedTopicPartitionRecords {
+			return partitionsForTest([]*kgo.Record{{Topic: topicName, Partition: 0, Value: []byte(v), Timestamp: time.Now()}})
+		}
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		go producer.ProduceSync(canceledCtx, Agent{NodeID: 0}, parts("canceled"))
+		synctest.Wait()
+
+		otherDone := make(chan ProduceResult, 1)
+		go func() { otherDone <- producer.ProduceSync(t.Context(), Agent{NodeID: 0}, parts("other")) }()
+		synctest.Wait()
+
+		cancel()
+		synctest.Wait()
+		close(release)
+
+		res := <-otherDone
+		require.NoError(t, res.error())
 	})
 }
 

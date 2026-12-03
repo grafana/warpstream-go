@@ -229,8 +229,8 @@ func (h *Hedger) ProduceSync(ctx context.Context, primaryID int32, routedPartiti
 
 	// workCtx scopes both the primary and any hedge waves to this single
 	// ProduceSync call. Canceling it (fallback wins, or function returns)
-	// unwinds in-flight attempts at the next ctx check instead of letting
-	// them run out their per-attempt deadline.
+	// stops waiting on in-flight attempts and ends further waves; an attempt
+	// already handed to KafkaDirectProducer still runs to its deadline.
 	workCtx, cancelWorkCtx := context.WithCancel(ctx)
 	defer cancelWorkCtx()
 
@@ -415,7 +415,8 @@ func (h *Hedger) withCoverageCheck(res ProduceResult, nodeID int32, requested []
 // runHedgingAttemptsAndRaceWithPrimary races the hedge fallback against
 // the in-flight primary; the first to produce a usable outcome wins.
 // workCtx scopes both legs and is cancelled by the caller's deferred
-// cancel as soon as this function returns, which unwinds the losing leg.
+// cancel as soon as this function returns, which stops the losing leg from
+// starting further waves.
 // The reported attempts is the depth of the winning leg: 1 when the
 // primary wins, the fallback's own depth when the fallback wins.
 // If both legs fail, the fallback's attempt depth is reported.
