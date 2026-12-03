@@ -66,6 +66,11 @@ type Config struct {
 	// MetadataRefreshInterval is how often the AgentPool is refreshed in the
 	// background. Each refresh updates the partition assignment strategy and
 	// purges agent-stats entries for agents that have left the cluster.
+	//
+	// The value is also passed to franz-go as kgo.MetadataMaxAge, so it must be
+	// one franz-go accepts alongside its default kgo.MetadataMinAge (5s) and its
+	// upper limit. Validate does not check this: NewWarpstreamClient returns
+	// franz-go's error for a value outside that range, as kgo.NewClient does.
 	MetadataRefreshInterval time.Duration
 
 	// OnDemandMetadataRefreshInterval is the shortest gap between the start of
@@ -283,7 +288,9 @@ func WithProduceRequestTimeoutOverhead(d time.Duration) Opt {
 }
 
 // WithHealthCheckSlowMultiplier sets the factor over the cluster baseline
-// latency above which an agent is marked slow. Must be >= 1.
+// latency above which an agent is marked slow. Must be >= 1. Near 1, agents just
+// above the mean count as slow, which can trip MaxSlowFraction in a healthy
+// cluster and suppress hedging; raise WithHealthCheckMaxSlowFraction with it.
 func WithHealthCheckSlowMultiplier(v float64) Opt {
 	return opt{func(c *Config) { c.HealthCheck.SlowMultiplier = v }}
 }
@@ -330,7 +337,8 @@ func WithClusterStatsTTL(d time.Duration) Opt {
 }
 
 // WithMetadataRefreshInterval sets how often the agent pool is refreshed in the
-// background.
+// background. franz-go limits the accepted range; see
+// Config.MetadataRefreshInterval.
 func WithMetadataRefreshInterval(d time.Duration) Opt {
 	return opt{func(c *Config) { c.MetadataRefreshInterval = d }}
 }
