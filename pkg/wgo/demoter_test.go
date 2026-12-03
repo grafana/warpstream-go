@@ -956,6 +956,63 @@ func TestDemoter_TransitionsTotal(t *testing.T) {
 	`), "warpstream_demoter_transitions_total"))
 }
 
+func TestDemoter_FailOpenClearsDemotion(t *testing.T) {
+	const (
+		healthyID = int32(1)
+		sparseID  = int32(2)
+	)
+	topic := "t"
+	part := int32(0)
+	health := HealthCheckConfig{
+		SlowMultiplier:    2.0,
+		MaxSlowFraction:   0.3,
+		FaultyThreshold:   0.05,
+		MaxFaultyFraction: 0.3,
+	}
+	cfg := DemoterConfig{ProbeInterval: time.Second}
+
+	tr := NewAverageAgentStatsTracker()
+	nowNs := time.Now().UnixNano()
+	seedFullWindow(tr, healthyID, nowNs, 20, 10, 0)
+	seedFullWindow(tr, sparseID, nowNs, 10, 10, 10)
+
+	inner := &mockPartitionAssignmentStrategy{
+		candidates: map[partitionKey][]Agent{{topic, part}: healthyAgents(sparseID, healthyID)},
+	}
+	d, reg := newTestDemoter(inner, tr, health, cfg)
+	now := time.Now()
+	d.now = func() time.Time { return now }
+
+	d.Candidates(topic, part, 2)
+	require.Equal(t, float64(1), d.demotedAgentsCount())
+
+	// The demoted agent's traffic dries up to one bucket: its stats no longer
+	// qualify, so the Demoter fails open and routes to it as healthy.
+	tr.PurgeAgents([]int32{sparseID})
+	seedSingleBucket(tr, sparseID, nowNs, 1, 10, 0)
+	now = now.Add(cfg.ProbeInterval / 2)
+	cands := d.Candidates(topic, part, 2)
+	require.NotEmpty(t, cands)
+	assert.Equal(t, Agent{NodeID: sparseID, State: AgentStateHealthy}, cands[0])
+	assert.Equal(t, float64(0), d.demotedAgentsCount())
+
+	// Two requests, one failed, are below the sample gate of an agent that is
+	// not demoted, so they must not demote it again.
+	tr.PurgeAgents([]int32{sparseID})
+	seedSingleBucket(tr, sparseID, nowNs, 0, 0, 1)
+	seedSingleBucket(tr, sparseID, nowNs-bucketDurationNs, 1, 10, 0)
+	cands = d.Candidates(topic, part, 2)
+	require.NotEmpty(t, cands)
+	assert.Equal(t, Agent{NodeID: sparseID, State: AgentStateHealthy}, cands[0])
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP warpstream_demoter_transitions_total Total number of Demoter state edges, by transition (demoted or restored). Dropping a departed agent is not a restore.
+		# TYPE warpstream_demoter_transitions_total counter
+		warpstream_demoter_transitions_total{transition="demoted"} 1
+		warpstream_demoter_transitions_total{transition="restored"} 1
+	`), "warpstream_demoter_transitions_total"))
+}
+
 func TestDemoter_RefreshDoesNotCountRestored(t *testing.T) {
 	const (
 		healthyID = int32(1)

@@ -260,10 +260,10 @@ func (d *Demoter) isDemoted(now time.Time, nodeID int32, clusterStats ClusterSta
 	if !hasClusterStats {
 		return false
 	}
-	stats, ok := d.tracker.AgentStats(now, nodeID)
-	if !ok {
-		return false
-	}
+	// Without enough data to qualify, the agent fails open. A demoted one is
+	// restored below, so it is neither counted as demoted nor left on the
+	// relaxed gate while it is routed as healthy.
+	stats, hasAgentStats := d.tracker.AgentStats(now, nodeID)
 
 	// Hysteresis on the error-rate gate: a never-demoted agent must
 	// accumulate at least errorRateMinRequests observations before its
@@ -288,7 +288,7 @@ func (d *Demoter) isDemoted(now time.Time, nodeID int32, clusterStats ClusterSta
 			minRequests = 1
 		}
 
-		isFaulty = stats.RequestCount >= minRequests && stats.ErrorRate > clusterStats.FaultyThreshold
+		isFaulty = hasAgentStats && stats.RequestCount >= minRequests && stats.ErrorRate > clusterStats.FaultyThreshold
 
 		switch {
 		case isFaulty && !wasDemoted:
