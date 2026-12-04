@@ -118,7 +118,7 @@ require (
 
 replace github.com/grafana/warpstream-go => ../../../..
 
-replace github.com/prometheus/alertmanager => github.com/prometheus/alertmanager v0.34.1
+replace github.com/prometheus/alertmanager => github.com/prometheus/alertmanager v0.35.1
 
 replace github.com/prometheus/prometheus => github.com/grafana/mimir-prometheus v1.8.2-0.20261007153231-4582b0c28e5d
 
