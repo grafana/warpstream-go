@@ -139,6 +139,34 @@ func TestConfig_Validate(t *testing.T) {
 			mutate:     func(c *Config) { c.OnDemandMetadataRefreshInterval = 0 },
 			wantErrMsg: "on-demand metadata refresh interval must be positive",
 		},
+		"zero metadata refresh interval is rejected": {
+			mutate:     func(c *Config) { c.MetadataRefreshInterval = 0 },
+			wantErrMsg: "metadata refresh interval must be between 10ms and 1h",
+		},
+		"negative metadata refresh interval is rejected": {
+			mutate:     func(c *Config) { c.MetadataRefreshInterval = -time.Nanosecond },
+			wantErrMsg: "metadata refresh interval must be between 10ms and 1h",
+		},
+		"metadata refresh interval below 10ms is rejected": {
+			mutate:     func(c *Config) { c.MetadataRefreshInterval = 10*time.Millisecond - time.Nanosecond },
+			wantErrMsg: "metadata refresh interval must be between 10ms and 1h",
+		},
+		"metadata refresh interval of 10ms is valid": {
+			mutate: func(c *Config) {
+				c.MetadataRefreshInterval = 10 * time.Millisecond
+				c.OnDemandMetadataRefreshInterval = 10 * time.Millisecond
+			},
+		},
+		"metadata refresh interval of 2s is valid": {
+			mutate: func(c *Config) { c.MetadataRefreshInterval = 2 * time.Second },
+		},
+		"metadata refresh interval of 1h is valid": {
+			mutate: func(c *Config) { c.MetadataRefreshInterval = time.Hour },
+		},
+		"metadata refresh interval above 1h is rejected": {
+			mutate:     func(c *Config) { c.MetadataRefreshInterval = time.Hour + time.Nanosecond },
+			wantErrMsg: "metadata refresh interval must be between 10ms and 1h",
+		},
 		"negative on-demand metadata refresh interval is rejected": {
 			mutate:     func(c *Config) { c.OnDemandMetadataRefreshInterval = -1 },
 			wantErrMsg: "on-demand metadata refresh interval must be positive",

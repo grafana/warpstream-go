@@ -45,10 +45,11 @@ const (
 // cluster baseline, which drifts as load redistributes; and error-based
 // demotion doesn't cascade, whereas latency does (demote slow agent → load
 // redistributes → next slowest deteriorates → demote that one → …).
-// Recovery is window-based either way — a demoted agent clears once its bad
-// observations age out of the stats window and probes refill it — but once
-// demoted the per-agent sample gate relaxes to a single request, so sparse
-// probe traffic is enough to re-evaluate and restore it.
+// Recovery is window-based either way: a demoted agent is restored when its
+// windowed error rate is at or below the threshold, or when its stats no longer
+// qualify. Old errors need not expire first, since good probe traffic can bring
+// the rate down. Once demoted, the per-agent sample gate relaxes to a single
+// request, so sparse probe traffic is enough to re-evaluate and restore it.
 type DemoterConfig struct {
 	// ProbeInterval is the minimum wall-clock gap between probes to the
 	// same demoted agent. Within an interval, the first routing decision

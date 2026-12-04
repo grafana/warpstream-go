@@ -59,12 +59,8 @@ func testWarpstreamOpts(clusterAddr, topic string) []Opt {
 // Extra opts are appended after the shared defaults, so a test can add options
 // (e.g. WithHooks) or override a default.
 //
-// The background metadata refresh goroutine runs; its ticker
-// (MetadataRefreshInterval) is well above any individual test's virtual runtime
-// so the timer never fires on its own. Routing a record with no candidate
-// nudges an on-demand refresh, which is expected. t.Cleanup runs inside the
-// bubble and Close cancels the refresh ctx and joins the goroutine before the
-// bubble ends.
+// Background refreshes run on the fake clock. t.Cleanup runs inside the bubble
+// and Close stops the refresh goroutine before the bubble ends.
 func newTestWarpstreamClient(t *testing.T, topic string, numPartitions int32, opts ...Opt) (*WarpstreamClient, *kfake.Cluster, string, *kfake.VirtualNetwork) {
 	t.Helper()
 
@@ -1986,6 +1982,31 @@ func TestWarpstreamClient_ReusedPooledRecordsAreRaceFree(t *testing.T) {
 				"expected the hedge path to fire; the test would not cover the regression otherwise")
 		})
 	})
+}
+
+func TestWarpstreamClient_MetadataRefreshInterval(t *testing.T) {
+	for _, interval := range []time.Duration{10 * time.Millisecond, 2 * time.Second, DefaultMetadataRefreshInterval, time.Hour} {
+		t.Run(interval.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const topic = "test-topic"
+				c, _, _, _ := newTestWarpstreamClient(t, topic, 1,
+					WithMetadataRefreshInterval(interval),
+					WithOnDemandMetadataRefreshInterval(min(interval, time.Second)),
+					WithLinger(0))
+
+				results := c.ProduceSync(t.Context(), []*kgo.Record{
+					{Topic: topic, Partition: 0, Value: []byte("v")},
+				})
+				require.Len(t, results, 1)
+				require.NoError(t, results[0].Err)
+				assertOnDemandRefresh(t, c, 0, 0)
+
+				time.Sleep(interval)
+				synctest.Wait()
+				assertOnDemandRefresh(t, c, 0, 1)
+			})
+		})
+	}
 }
 
 func TestWarpstreamClient_OnDemandMetadataRefresh(t *testing.T) {

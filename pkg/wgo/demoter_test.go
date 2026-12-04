@@ -462,12 +462,10 @@ func TestDemoter_Candidates(t *testing.T) {
 		now = now.Add(cfg.ProbeInterval + time.Millisecond)
 
 		// Second call. The agent's error rate is still 100%, but
-		// RequestCount=6 < gate=20. With the current implementation,
-		// isDemoted returns false here and slowID is misclassified as
-		// healthy — it appears in the primary slot with State=Healthy
-		// (the bug). The correct behaviour is to stay demoted: the
-		// next probe is due, so slowID should surface as the primary
-		// with State=Demoted.
+		// RequestCount=6 < the strict gate of 20. An already-demoted agent
+		// uses the relaxed one-request gate, so these sparse failing probes
+		// keep it demoted: the next probe is due, so slowID surfaces as the
+		// primary with State=Demoted.
 		second := d.Candidates(topic, part, 2)
 		require.NotEmpty(t, second)
 		assert.Equal(t, slowID, second[0].NodeID)
@@ -986,8 +984,8 @@ func TestDemoter_FailOpenClearsDemotion(t *testing.T) {
 	d.Candidates(topic, part, 2)
 	require.Equal(t, float64(1), d.demotedAgentsCount())
 
-	// The demoted agent's traffic dries up to one bucket: its stats no longer
-	// qualify, so the Demoter fails open and routes to it as healthy.
+	// The demoted agent's traffic dries up to one bucket, so its stats no longer
+	// qualify. It is routed as healthy and no longer counted as demoted.
 	tr.PurgeAgents([]int32{sparseID})
 	seedSingleBucket(tr, sparseID, nowNs, 1, 10, 0)
 	now = now.Add(cfg.ProbeInterval / 2)
@@ -996,8 +994,8 @@ func TestDemoter_FailOpenClearsDemotion(t *testing.T) {
 	assert.Equal(t, Agent{NodeID: sparseID, State: AgentStateHealthy}, cands[0])
 	assert.Equal(t, float64(0), d.demotedAgentsCount())
 
-	// Two requests, one failed, are below the sample gate of an agent that is
-	// not demoted, so they must not demote it again.
+	// The agent is held to the strict sample gate again: two requests, one
+	// failed, are too few to demote it.
 	tr.PurgeAgents([]int32{sparseID})
 	seedSingleBucket(tr, sparseID, nowNs, 0, 0, 1)
 	seedSingleBucket(tr, sparseID, nowNs-bucketDurationNs, 1, 10, 0)
