@@ -462,12 +462,10 @@ func TestDemoter_Candidates(t *testing.T) {
 		now = now.Add(cfg.ProbeInterval + time.Millisecond)
 
 		// Second call. The agent's error rate is still 100%, but
-		// RequestCount=6 < gate=20. With the current implementation,
-		// isDemoted returns false here and slowID is misclassified as
-		// healthy — it appears in the primary slot with State=Healthy
-		// (the bug). The correct behaviour is to stay demoted: the
-		// next probe is due, so slowID should surface as the primary
-		// with State=Demoted.
+		// RequestCount=6 < the strict gate of 20. An already-demoted agent
+		// uses the relaxed one-request gate, so these sparse failing probes
+		// keep it demoted: the next probe is due, so slowID surfaces as the
+		// primary with State=Demoted.
 		second := d.Candidates(topic, part, 2)
 		require.NotEmpty(t, second)
 		assert.Equal(t, slowID, second[0].NodeID)
@@ -947,6 +945,63 @@ func TestDemoter_TransitionsTotal(t *testing.T) {
 	seedFullWindow(tr, slowID, nowNs, 20, 10, 0)
 	now = now.Add(cfg.ProbeInterval + time.Millisecond)
 	d.Candidates(topic, part, 2)
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP warpstream_demoter_transitions_total Total number of Demoter state edges, by transition (demoted or restored). Dropping a departed agent is not a restore.
+		# TYPE warpstream_demoter_transitions_total counter
+		warpstream_demoter_transitions_total{transition="demoted"} 1
+		warpstream_demoter_transitions_total{transition="restored"} 1
+	`), "warpstream_demoter_transitions_total"))
+}
+
+func TestDemoter_FailOpenClearsDemotion(t *testing.T) {
+	const (
+		healthyID = int32(1)
+		sparseID  = int32(2)
+	)
+	topic := "t"
+	part := int32(0)
+	health := HealthCheckConfig{
+		SlowMultiplier:    2.0,
+		MaxSlowFraction:   0.3,
+		FaultyThreshold:   0.05,
+		MaxFaultyFraction: 0.3,
+	}
+	cfg := DemoterConfig{ProbeInterval: time.Second}
+
+	tr := NewAverageAgentStatsTracker()
+	nowNs := time.Now().UnixNano()
+	seedFullWindow(tr, healthyID, nowNs, 20, 10, 0)
+	seedFullWindow(tr, sparseID, nowNs, 10, 10, 10)
+
+	inner := &mockPartitionAssignmentStrategy{
+		candidates: map[partitionKey][]Agent{{topic, part}: healthyAgents(sparseID, healthyID)},
+	}
+	d, reg := newTestDemoter(inner, tr, health, cfg)
+	now := time.Now()
+	d.now = func() time.Time { return now }
+
+	d.Candidates(topic, part, 2)
+	require.Equal(t, float64(1), d.demotedAgentsCount())
+
+	// The demoted agent's traffic dries up to one bucket, so its stats no longer
+	// qualify. It is routed as healthy and no longer counted as demoted.
+	tr.PurgeAgents([]int32{sparseID})
+	seedSingleBucket(tr, sparseID, nowNs, 1, 10, 0)
+	now = now.Add(cfg.ProbeInterval / 2)
+	cands := d.Candidates(topic, part, 2)
+	require.NotEmpty(t, cands)
+	assert.Equal(t, Agent{NodeID: sparseID, State: AgentStateHealthy}, cands[0])
+	assert.Equal(t, float64(0), d.demotedAgentsCount())
+
+	// The agent is held to the strict sample gate again: two requests, one
+	// failed, are too few to demote it.
+	tr.PurgeAgents([]int32{sparseID})
+	seedSingleBucket(tr, sparseID, nowNs, 0, 0, 1)
+	seedSingleBucket(tr, sparseID, nowNs-bucketDurationNs, 1, 10, 0)
+	cands = d.Candidates(topic, part, 2)
+	require.NotEmpty(t, cands)
+	assert.Equal(t, Agent{NodeID: sparseID, State: AgentStateHealthy}, cands[0])
 
 	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
 		# HELP warpstream_demoter_transitions_total Total number of Demoter state edges, by transition (demoted or restored). Dropping a departed agent is not a restore.

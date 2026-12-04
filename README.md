@@ -44,6 +44,8 @@ The `Demoter` is not a separate pipeline stage: it wraps the routing strategy, s
 
 ### Routing: pick a primary per partition
 
+`MetadataRefreshInterval` controls the background agent-pool refresh and sets both franz-go metadata ages. It accepts 10ms through 1h, inclusive, and defaults to 10s. Setting both ages keeps franz-go's normal automatic refreshes at least that far apart. The client's on-demand pool refreshes request fresh metadata separately and follow `OnDemandMetadataRefreshInterval` and its backoff.
+
 For every record the client asks a `PartitionAssignmentStrategy` for an ordered candidate list. The first entry is the primary, the rest are fallbacks. Two properties matter:
 
 - **Deterministic.** Given the same Metadata view, every client instance picks the same primary and the same secondary for a given partition. Hedge load is predictable and analysable instead of randomly smeared across agents.
@@ -85,8 +87,8 @@ Before accepting a primary response, the Hedger checks that it includes every re
 
 The hedge decision is **data-driven**, not unconditional. The Hedger consults rolling per-agent latency and error stats (the same window the `Demoter` uses, so both components agree on "is agent X bad?"). When the primary looks unhealthy the hedge delay is the cluster's baseline latency, so the fallback fires quickly. When the primary looks healthy the delay is multiplied so we don't stampede the cluster during normal operation — but we still hedge, because tail-latency amplification (every application request fans out to all partitions; one slow primary stalls the whole request) is the dominant cost we're trying to avoid. Either way the computed delay is floored at the configured `MinHedgeDelay` (probes are the exception — they fire the fallback immediately with no delay).
 
-Two cluster-wide guard rails suppress hedging entirely:
-- **Slow-fraction guard.** Too many agents are slower than baseline → hedging would amplify the problem; back off.
+Two cluster-wide guards suppress proactive latency hedging. Retries after a failed primary and immediate hedges for demoted-agent probes remain possible.
+- **Slow-fraction guard.** Too many agents are slower than baseline → hedging would amplify the problem; back off. An agent is slow when its latency exceeds `SlowMultiplier` times the baseline, the mean of the per-agent latencies. At a `SlowMultiplier` near 1, agents just above the mean count as slow, so normal latency differences between agents can push the slow fraction over `MaxSlowFraction` and suppress proactive hedging. To run with a `SlowMultiplier` near 1 on purpose, raise `MaxSlowFraction` with it; a `MaxSlowFraction` of 1 turns the guard off. The default `SlowMultiplier` is 2.
 - **Faulty-fraction guard.** Too many agents are erroring → ditto.
 
 These guards make the client fail safely under correlated outages instead of multiplying produce traffic just when the cluster can least afford it.
@@ -103,13 +105,15 @@ Demotion is driven only by error rate, not by latency — the `Hedger` already c
 - **It doesn't cascade.** Routing around a faulty agent moves its traffic to healthy agents without making *them* faulty. Routing around a *slow* agent adds that load to the others, which can push the next-slowest over the line and demote it too, and so on. Latency is coupled across agents through load; error rate is not.
 - **Its threshold is absolute.** Faulty means "windowed error rate over a fixed `FaultyThreshold`", so the bar to recover never moves. A latency threshold would have to be relative to the cluster baseline, which itself drifts as load redistributes — a moving target for a recovering agent.
 
-Recovery is *not* instantaneous, and this is symmetric between error- and latency-based signals: both read the same rolling stats window (~60s), so a demoted agent only clears once its bad observations age out of the window and the probe traffic refills it with good ones. What the error path adds is hysteresis that keeps recovery from stalling on low probe volume: once an agent is demoted, its per-agent sample gate relaxes to a single request, so even sparse probes are enough to re-evaluate it, and it flips back to healthy the moment the windowed rate falls below the threshold. If probes are so sparse the agent drops below the minimum filled-bucket count, the Demoter fails open and treats it as healthy rather than leaving it stuck demoted.
+Recovery is *not* instantaneous, and this is symmetric between error- and latency-based signals: both read the same rolling stats window (~60s), so a demoted agent is judged on that window, not on its latest request. For the error path, recovery happens when the windowed error rate is at or below the threshold, or when the agent no longer has qualifying stats (see below). It does not require every old error to expire: good probe traffic can bring the rate down while older errors are still in the window. What the error path adds is hysteresis that keeps recovery from stalling on low probe volume: once an agent is demoted, its per-agent sample gate relaxes to a single request, so even sparse probes are enough to re-evaluate it. If probes are so sparse the agent drops below the minimum filled-bucket count, the Demoter fails open and restores it rather than leaving it stuck demoted: it is routed as healthy, no longer counted as demoted, and held to the strict sample gate again.
 
 The `Hedger` handles the "slow but working" case; the Demoter handles the "really broken" case. Together they cover the spectrum without either component having to decide both.
 
 ### Stats: a single rolling-window view shared by both controllers
 
 Every produce attempt (primary or hedge wave) feeds latency and error data into a rolling per-agent stats tracker. Both the `Hedger` and the `Demoter` read from the same tracker through the same `HealthCheckConfig`, so they always agree on which agents are slow and which are faulty. The tracker is bucketed over a rolling 60s window (6 buckets, 10s each) so a transient blip doesn't trigger immediate intervention and a recovery is reflected quickly.
+
+After a backward wall-clock jump, buckets more than one 10s bucket ahead of the current bucket are ignored. Allowing the next bucket avoids discarding concurrent writes that cross a bucket boundary after a stats read captures the time. Ignored buckets remain stored until new traffic overwrites their slots.
 
 ### Wire layer: franz-go, used as a transport
 

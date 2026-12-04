@@ -190,6 +190,42 @@ func TestAverageAgentStatsTracker_TrackAgentRequest(t *testing.T) {
 	})
 }
 
+func TestAverageAgentStatsTracker_BackwardClockJump(t *testing.T) {
+	t.Run("buckets from before a backward jump are ignored", func(t *testing.T) {
+		tr := NewAverageAgentStatsTracker()
+		before := time.Unix(100_000, 0)
+		seedFullWindow(tr, 1, before.UnixNano(), 10, 10, 10)
+
+		// The clock steps back five minutes: every seeded bucket is now far in the future.
+		after := before.Add(-5 * time.Minute)
+		snap := tr.stats[1].snapshot(after.UnixNano())
+		assert.Zero(t, snap.totalRequestsCount())
+		assert.Zero(t, snap.filledBuckets)
+
+		// New traffic after the jump is not mixed with the stale buckets.
+		tr.TrackAgentRequest(after, 1, 5*time.Millisecond, nil)
+		snap = tr.stats[1].snapshot(after.UnixNano())
+		assert.Equal(t, int64(1), snap.totalRequestsCount())
+		assert.Equal(t, int64(0), snap.faultyRequestsCount)
+		assert.Equal(t, int64(1), snap.filledBuckets)
+	})
+
+	t.Run("a bucket one ahead of now still counts", func(t *testing.T) {
+		tr := NewAverageAgentStatsTracker()
+		now := time.Unix(100_000, 0)
+
+		// A request tracked just past the next boundary, snapshot taken just before it.
+		tr.TrackAgentRequest(now.Add(bucketDuration), 1, 5*time.Millisecond, nil)
+		snap := tr.stats[1].snapshot(now.UnixNano())
+		assert.Equal(t, int64(1), snap.totalRequestsCount())
+
+		// Two buckets ahead does not.
+		tr.TrackAgentRequest(now.Add(2*bucketDuration), 2, 5*time.Millisecond, nil)
+		snap = tr.stats[2].snapshot(now.UnixNano())
+		assert.Zero(t, snap.totalRequestsCount())
+	})
+}
+
 func TestAverageAgentStatsTracker_PurgeAgents(t *testing.T) {
 	tests := map[string]struct {
 		recordNodeIDs []int32
