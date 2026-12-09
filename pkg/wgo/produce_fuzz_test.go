@@ -63,9 +63,10 @@ func FuzzEncodeBatch_RoundTripsAndMatchesEstimate(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		records := fuzzRecords(data)
-		encoded, uncompressedBytes, compressedBytes := encodeBatch(records)
+		encoded, uncompressedBytes, compressedBytes, compressionType := encodeBatch(records)
 
 		rb := decodeRecordBatch(t, encoded)
+		require.Equal(t, uint8(rb.Attributes&0x7), compressionType)
 		require.EqualValues(t, len(records), rb.NumRecords)
 		require.EqualValues(t, len(records)-1, rb.LastOffsetDelta)
 		require.Equal(t, records[0].Timestamp.UnixMilli(), rb.FirstTimestamp)

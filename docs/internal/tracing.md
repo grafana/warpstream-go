@@ -27,9 +27,10 @@ franz-go uses:
   unset, so a sampled-only tracer can read the sampling decision. A tracer injects its
   `traceparent` header here, while the record is still mutable; the header is then encoded
   into the wire batch and travels to the consumer.
-- **Unbuffered** fires before the caller observes a record's outcome. For `Produce` the
-  promise is wrapped so the hook runs just before it, mirroring franz-go (unbuffered hook,
-  then promise). For `ProduceSync` the hooks fire, in input order, on the calling goroutine —
+- **Unbuffered** fires before the caller observes a record's outcome, after the record's
+  produce-result fields (`LeaderEpoch`, `ProducerID`, `ProducerEpoch`, and `Attrs` on
+  success) are finalized. For `Produce` the promise is wrapped so the fields are set and the
+  hook runs just before it, mirroring franz-go (fields, unbuffered hook, then promise). For `ProduceSync` the hooks fire, in input order, on the calling goroutine —
   after it has finalized every result. A call that rejects some records for routing and
   produces the rest still fires unbuffered once per record, at that return. Spans for the
   rejected records stay open until the accepted records finish. Rejected records do not

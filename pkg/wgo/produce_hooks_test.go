@@ -522,3 +522,95 @@ func consumeOne(t *testing.T, clusterAddr, topic string, vnet *kfake.VirtualNetw
 	require.Len(t, recs, 1)
 	return recs[0]
 }
+
+type recordFieldsSnapshot struct {
+	leaderEpoch   int32
+	producerID    int64
+	producerEpoch int16
+	attrs         kgo.RecordAttrs
+}
+
+func snapshotRecordFields(r *kgo.Record) recordFieldsSnapshot {
+	return recordFieldsSnapshot{r.LeaderEpoch, r.ProducerID, r.ProducerEpoch, r.Attrs}
+}
+
+// fieldsHook captures values at hook time; reading the record later cannot
+// prove when the fields were set.
+type fieldsHook struct {
+	mu         sync.Mutex
+	buffered   *recordFieldsSnapshot
+	unbuffered *recordFieldsSnapshot
+}
+
+func (h *fieldsHook) OnProduceRecordBuffered(r *kgo.Record) {
+	s := snapshotRecordFields(r)
+	h.mu.Lock()
+	h.buffered = &s
+	h.mu.Unlock()
+}
+
+func (h *fieldsHook) OnProduceRecordUnbuffered(r *kgo.Record, _ error) {
+	s := snapshotRecordFields(r)
+	h.mu.Lock()
+	h.unbuffered = &s
+	h.mu.Unlock()
+}
+
+func TestWarpstreamClient_ProducedRecordFieldsAtHooks(t *testing.T) {
+	const topic = "test-topic"
+
+	// Nonzero values check that IDs are reset and failed records keep their Attrs.
+	staleAttrs := kgo.NewRecordAttrs(kgo.RecordAttrsOpts{Codec: kgo.CompressionCodecType(4)})
+	newRecord := func(partition int32) *kgo.Record {
+		return &kgo.Record{
+			Topic: topic, Partition: partition, Value: []byte("v"), Timestamp: time.Now(),
+			LeaderEpoch: 7, ProducerID: 9, ProducerEpoch: 3, Attrs: staleAttrs,
+		}
+	}
+	incoming := recordFieldsSnapshot{7, 9, 3, staleAttrs}
+
+	for _, api := range []string{"Produce", "ProduceSync"} {
+		produce := func(t *testing.T, c *WarpstreamClient, rec *kgo.Record) {
+			t.Helper()
+			switch api {
+			case "Produce":
+				done := make(chan struct{})
+				c.Produce(t.Context(), rec, func(*kgo.Record, error) { close(done) })
+				<-done
+			case "ProduceSync":
+				c.ProduceSync(t.Context(), []*kgo.Record{rec})
+			}
+		}
+
+		t.Run(api+" success replaces stale metadata", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hook := &fieldsHook{}
+				c, _, _, _ := newTestWarpstreamClient(t, topic, 1, WithHooks(hook))
+				rec := newRecord(0)
+				produce(t, c, rec)
+
+				require.NotNil(t, hook.buffered)
+				assert.Equal(t, incoming, *hook.buffered)
+				require.NotNil(t, hook.unbuffered)
+				assert.Equal(t, snapshotRecordFields(rec), *hook.unbuffered, "unbuffered hook must see the finalized metadata")
+				assert.Equal(t, int32(-1), rec.LeaderEpoch)
+				assert.Equal(t, int64(-1), rec.ProducerID)
+				assert.Equal(t, int16(-1), rec.ProducerEpoch)
+				assert.NotEqual(t, staleAttrs, rec.Attrs, "success must replace the stale Attrs")
+			})
+		})
+
+		t.Run(api+" failure keeps Attrs", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hook := &fieldsHook{}
+				c, _, _, _ := newTestWarpstreamClient(t, topic, 1, WithHooks(hook))
+				rec := newRecord(99) // out-of-range partition: rejected before dispatch
+				produce(t, c, rec)
+
+				require.NotNil(t, hook.unbuffered)
+				assert.Equal(t, recordFieldsSnapshot{-1, -1, -1, staleAttrs}, *hook.unbuffered)
+				assert.Equal(t, staleAttrs, rec.Attrs, "failure must preserve the existing Attrs")
+			})
+		})
+	}
+}
