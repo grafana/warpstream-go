@@ -380,9 +380,11 @@ func TestWarpstreamClient_ProduceSync(t *testing.T) {
 			require.Error(t, results[0].Err)
 			assert.ErrorIs(t, results[0].Err, kerr.MessageTooLarge)
 			assert.Same(t, records[0], results[0].Record)
+			assertProducedRecordFields(t, results[0].Record)
 
 			assert.NoError(t, results[1].Err)
 			assert.Same(t, records[1], results[1].Record)
+			assertProducedRecordFields(t, results[1].Record)
 
 			assert.Equal(t, float64(1), testutil.ToFloat64(c.metrics.produceRecordsRejectedTotal.WithLabelValues(produceRejectedRecordTooLarge)))
 			assert.Equal(t, float64(0), testutil.ToFloat64(c.metrics.produceRecordsRejectedTotal.WithLabelValues(produceRejectedNoAgentAssigned)))
@@ -1071,9 +1073,8 @@ func TestWarpstreamClient_ProduceSync(t *testing.T) {
 func TestWarpstreamClient_RoutingFailureLeavesTimestampUnstamped(t *testing.T) {
 	const topic = "test-topic"
 
-	// A record with an unset timestamp routed to an unknown topic-partition fails
-	// before dispatch. The record must be left unstamped so a later retry stamps a
-	// fresh produce time instead of reusing the failed attempt's.
+	// Routing failures must leave an unset timestamp untouched so a retry gets
+	// a fresh produce time. The ID and epoch fields still become -1.
 	t.Run("ProduceSync", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			c, _, _, _ := newTestWarpstreamClient(t, topic, 1)
@@ -1082,7 +1083,8 @@ func TestWarpstreamClient_RoutingFailureLeavesTimestampUnstamped(t *testing.T) {
 			results := c.ProduceSync(t.Context(), []*kgo.Record{rec})
 			require.Len(t, results, 1)
 			require.Error(t, results[0].Err)
-			assert.True(t, rec.Timestamp.IsZero(), "routing failure must not stamp the caller's record")
+			assert.True(t, rec.Timestamp.IsZero(), "routing failure must not stamp the caller's timestamp")
+			assertProducedRecordFields(t, rec)
 		})
 	})
 
@@ -1125,9 +1127,234 @@ func TestWarpstreamClient_RoutingFailureLeavesTimestampUnstamped(t *testing.T) {
 			})
 			<-done
 			require.Error(t, gotErr)
-			assert.True(t, rec.Timestamp.IsZero(), "routing failure must not stamp the caller's record")
+			assert.True(t, rec.Timestamp.IsZero(), "routing failure must not stamp the caller's timestamp")
+			assertProducedRecordFields(t, rec)
 		})
 	})
+}
+
+func assertProducedRecordFields(t *testing.T, r *kgo.Record) {
+	t.Helper()
+	assert.Equal(t, int32(-1), r.LeaderEpoch)
+	assert.Equal(t, int64(-1), r.ProducerID)
+	assert.Equal(t, int16(-1), r.ProducerEpoch)
+}
+
+func TestWarpstreamClient_ProducedRecordFieldsMatchFranzGo(t *testing.T) {
+	const topic = "test-topic"
+
+	newFranzClient := func(t *testing.T, clusterAddr string, vnet *kfake.VirtualNetwork) *kgo.Client {
+		fc, err := kgo.NewClient(
+			kgo.SeedBrokers(clusterAddr),
+			kgo.Dialer(vnet.DialContext),
+			kgo.DisableIdempotentWrite(),
+		)
+		require.NoError(t, err)
+		t.Cleanup(fc.Close)
+		return fc
+	}
+
+	assertMatch := func(t *testing.T, franzRec, wgoRec *kgo.Record) {
+		t.Helper()
+		assert.Equal(t, int32(-1), franzRec.LeaderEpoch)
+		assert.Equal(t, int64(-1), franzRec.ProducerID)
+		assert.Equal(t, int16(-1), franzRec.ProducerEpoch)
+		assert.Equal(t, franzRec.LeaderEpoch, wgoRec.LeaderEpoch)
+		assert.Equal(t, franzRec.ProducerID, wgoRec.ProducerID)
+		assert.Equal(t, franzRec.ProducerEpoch, wgoRec.ProducerEpoch)
+	}
+
+	t.Run("ProduceSync success", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, _, clusterAddr, vnet := newTestWarpstreamClient(t, topic, 1)
+			fc := newFranzClient(t, clusterAddr, vnet)
+
+			franzRec := &kgo.Record{Topic: topic, Partition: 0, Value: []byte("v"), Timestamp: time.Now()}
+			require.NoError(t, fc.ProduceSync(t.Context(), franzRec).FirstErr())
+
+			wgoRec := &kgo.Record{Topic: topic, Partition: 0, Value: []byte("v"), Timestamp: time.Now()}
+			wres := c.ProduceSync(t.Context(), []*kgo.Record{wgoRec})
+			require.NoError(t, wres[0].Err)
+
+			assertMatch(t, franzRec, wgoRec)
+		})
+	})
+
+	t.Run("Produce success", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, _, clusterAddr, vnet := newTestWarpstreamClient(t, topic, 1)
+			fc := newFranzClient(t, clusterAddr, vnet)
+
+			franzRec := &kgo.Record{Topic: topic, Partition: 0, Value: []byte("v"), Timestamp: time.Now()}
+			require.NoError(t, fc.ProduceSync(t.Context(), franzRec).FirstErr())
+
+			wgoRec := &kgo.Record{Topic: topic, Partition: 0, Value: []byte("v"), Timestamp: time.Now()}
+			done := make(chan error, 1)
+			c.Produce(t.Context(), wgoRec, func(_ *kgo.Record, err error) { done <- err })
+			require.NoError(t, <-done)
+
+			assertMatch(t, franzRec, wgoRec)
+		})
+	})
+
+	t.Run("Attrs on success with a compressible payload", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, _, clusterAddr, vnet := newTestWarpstreamClient(t, topic, 1)
+			fc := newFranzClient(t, clusterAddr, vnet)
+
+			// Repetition makes Snappy smaller than the raw payload.
+			value := bytes.Repeat([]byte("compress-me-"), 64)
+
+			franzRec := &kgo.Record{Topic: topic, Partition: 0, Value: value, Timestamp: time.Now()}
+			require.NoError(t, fc.ProduceSync(t.Context(), franzRec).FirstErr())
+
+			wgoRec := &kgo.Record{Topic: topic, Partition: 0, Value: value, Timestamp: time.Now()}
+			require.NoError(t, c.ProduceSync(t.Context(), []*kgo.Record{wgoRec})[0].Err)
+
+			require.Equal(t, uint8(2), franzRec.Attrs.CompressionType(), "franz-go must snappy-compress this payload")
+			assert.Equal(t, franzRec.Attrs, wgoRec.Attrs)
+			assert.Equal(t, uint8(2), wgoRec.Attrs.CompressionType())
+			assert.Equal(t, int8(0), wgoRec.Attrs.TimestampType())
+		})
+	})
+
+	t.Run("Attrs on success with an incompressible payload", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, _, clusterAddr, vnet := newTestWarpstreamClient(t, topic, 1)
+			fc := newFranzClient(t, clusterAddr, vnet)
+
+			// Distinct bytes keep this payload from shrinking with Snappy.
+			value := make([]byte, 256)
+			for i := range value {
+				value[i] = byte(i * 167)
+			}
+
+			franzRec := &kgo.Record{Topic: topic, Partition: 0, Value: value, Timestamp: time.Now()}
+			require.NoError(t, fc.ProduceSync(t.Context(), franzRec).FirstErr())
+
+			wgoRec := &kgo.Record{Topic: topic, Partition: 0, Value: value, Timestamp: time.Now()}
+			require.NoError(t, c.ProduceSync(t.Context(), []*kgo.Record{wgoRec})[0].Err)
+
+			require.Equal(t, uint8(0), franzRec.Attrs.CompressionType(), "franz-go must leave this payload uncompressed")
+			assert.Equal(t, franzRec.Attrs, wgoRec.Attrs)
+			assert.Equal(t, uint8(0), wgoRec.Attrs.CompressionType())
+			assert.Equal(t, int8(0), wgoRec.Attrs.TimestampType())
+		})
+	})
+}
+
+func TestWarpstreamClient_ProducedRecordFieldsOnFailure(t *testing.T) {
+	const topic = "test-topic"
+
+	injectPartitionError := func(cluster *kfake.Cluster, errorCode int16) {
+		cluster.ControlKey(int16(kmsg.Produce), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			pr := req.(*kmsg.ProduceRequest)
+			resp := pr.ResponseKind().(*kmsg.ProduceResponse)
+			resp.Topics = []kmsg.ProduceResponseTopic{{
+				Topic:      topic,
+				Partitions: []kmsg.ProduceResponseTopicPartition{{Partition: 0, ErrorCode: errorCode}},
+			}}
+			return resp, nil, true
+		})
+	}
+
+	t.Run("ProduceSync", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, _, _, _ := newTestWarpstreamClient(t, topic, 1)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			rec := &kgo.Record{Topic: topic, Partition: 0, Value: []byte("v"), Timestamp: time.Now()}
+			results := c.ProduceSync(ctx, []*kgo.Record{rec})
+			require.ErrorIs(t, results[0].Err, context.Canceled)
+			assertProducedRecordFields(t, rec)
+			// Failed produces preserve the record's existing Attrs, as in franz-go.
+			assert.Equal(t, kgo.RecordAttrs{}, rec.Attrs)
+		})
+	})
+
+	t.Run("Produce", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, _, _, _ := newTestWarpstreamClient(t, topic, 1)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			rec := &kgo.Record{Topic: topic, Partition: 0, Value: []byte("v"), Timestamp: time.Now()}
+			done := make(chan error, 1)
+			c.Produce(ctx, rec, func(_ *kgo.Record, err error) { done <- err })
+			require.ErrorIs(t, <-done, context.Canceled)
+			assertProducedRecordFields(t, rec)
+			assert.Equal(t, kgo.RecordAttrs{}, rec.Attrs)
+		})
+	})
+
+	// A compressible payload makes an incorrect Attrs update visible even
+	// when the broker rejects the batch.
+	t.Run("ProduceSync broker error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, cluster, _, _ := newTestWarpstreamClient(t, topic, 1)
+			injectPartitionError(cluster, kerr.MessageTooLarge.Code)
+			rec := &kgo.Record{Topic: topic, Partition: 0, Value: bytes.Repeat([]byte("compress-me-"), 64), Timestamp: time.Now()}
+			results := c.ProduceSync(t.Context(), []*kgo.Record{rec})
+			// Only failure matters here; the hedger may wrap the broker error.
+			require.Error(t, results[0].Err)
+			assertProducedRecordFields(t, rec)
+			assert.Equal(t, kgo.RecordAttrs{}, rec.Attrs)
+		})
+	})
+
+	t.Run("Produce broker error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, cluster, _, _ := newTestWarpstreamClient(t, topic, 1)
+			injectPartitionError(cluster, kerr.MessageTooLarge.Code)
+			rec := &kgo.Record{Topic: topic, Partition: 0, Value: bytes.Repeat([]byte("compress-me-"), 64), Timestamp: time.Now()}
+			done := make(chan error, 1)
+			c.Produce(t.Context(), rec, func(_ *kgo.Record, err error) { done <- err })
+			require.Error(t, <-done)
+			assertProducedRecordFields(t, rec)
+			assert.Equal(t, kgo.RecordAttrs{}, rec.Attrs)
+		})
+	})
+
+	// A cancellation reported to the caller must leave Attrs unchanged,
+	// even if the background produce later succeeds.
+	for _, api := range []string{"Produce", "ProduceSync"} {
+		t.Run(api+" canceled mid-flight then succeeds leaves Attrs untouched", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, _, _, _ := newTestWarpstreamClient(t, topic, 1)
+
+				// Pause after the broker replies so cancellation wins before completion.
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var once sync.Once
+				c.SetTestProduceResponseHook(func(context.Context, int32, *kmsg.ProduceResponse, error) {
+					once.Do(func() { close(entered) })
+					<-release
+				})
+
+				ctx, cancel := context.WithCancel(t.Context())
+				// Use a different codec so a late update cannot pass unnoticed.
+				seeded := kgo.NewRecordAttrs(kgo.RecordAttrsOpts{Codec: kgo.CompressionCodecType(3)})
+				rec := &kgo.Record{Topic: topic, Partition: 0, Value: bytes.Repeat([]byte("compress-me-"), 64), Timestamp: time.Now(), Attrs: seeded}
+
+				errCh := make(chan error, 1)
+				switch api {
+				case "Produce":
+					c.Produce(ctx, rec, func(_ *kgo.Record, err error) { errCh <- err })
+				case "ProduceSync":
+					go func() { errCh <- c.ProduceSync(ctx, []*kgo.Record{rec})[0].Err }()
+				}
+
+				// Wait for dispatch; synctest.Wait alone does not advance the linger timer.
+				<-entered
+				cancel()
+				require.ErrorIs(t, <-errCh, context.Canceled)
+
+				close(release)
+				synctest.Wait()
+
+				assert.Equal(t, seeded, rec.Attrs, "a canceled produce must not stamp Attrs even if it then succeeds")
+			})
+		})
+	}
 }
 
 func TestWarpstreamClient_Produce(t *testing.T) {
