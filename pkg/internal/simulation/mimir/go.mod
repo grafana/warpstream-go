@@ -12,8 +12,8 @@ require (
 	github.com/prometheus/common v0.72.1
 	github.com/prometheus/prometheus v1.99.0
 	github.com/stretchr/testify v1.12.1
-	github.com/twmb/franz-go v1.21.7
-	github.com/twmb/franz-go/pkg/kmsg v1.13.1
+	github.com/twmb/franz-go v1.22.2
+	github.com/twmb/franz-go/pkg/kmsg v1.15.0
 	go.yaml.in/yaml/v4 v4.0.0
 	google.golang.org/protobuf v1.36.12
 )
@@ -131,5 +131,3 @@ replace github.com/grafana/regexp => github.com/grafana/regexp v0.0.0-2025090510
 replace github.com/munnerz/goautoneg => github.com/grafana/goautoneg v0.0.0-20240607115440-f335c04c58ce
 
 replace github.com/prometheus/otlptranslator => github.com/grafana/mimir-otlptranslator v0.0.0-20251017074411-ea1e8f863e1d
-
-replace github.com/twmb/franz-go => github.com/twmb/franz-go v1.21.7

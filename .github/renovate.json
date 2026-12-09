@@ -21,14 +21,14 @@
     "osvVulnerabilityAlerts": true,
     "packageRules": [
         {
-            "description": "Keep franz-go on what Mimir ships until Mimir can take 1.22.x (see #108, #129)",
+            "description": "Don't go past franz-go 1.22.2, the version Mimir is upgrading to: a newer wgo requirement would force Mimir onto it when Mimir updates wgo (see #108, #129)",
             "matchManagers": [
                 "gomod"
             ],
             "matchPackageNames": [
                 "github.com/twmb/franz-go"
             ],
-            "allowedVersions": "<=1.21.7"
+            "allowedVersions": "<=1.22.2"
         },
         {
             "description": "kfake digest bumps pull franz-go forward (#112), hold them too",
