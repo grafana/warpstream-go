@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -62,6 +64,9 @@ type KafkaDirectProducer struct {
 	cfg     KafkaDirectProducerConfig
 	metrics *metrics
 
+	// gates holds a *agentGate per agent NodeID.
+	gates sync.Map
+
 	// onProduceResponse is a generic post-response hook invoked after
 	// broker.Request returns and before the response is propagated up
 	// the chain. The hook receives the per-attempt ctx, the response (may
@@ -84,8 +89,16 @@ func (s *KafkaDirectProducer) ProduceSync(ctx context.Context, target Agent, par
 	}
 	req.SetTimeout(int32(s.cfg.ProduceRequestTimeout.Milliseconds()))
 
-	attemptCtx, cancel := context.WithTimeout(ctx, s.cfg.ProduceRequestTimeout+s.cfg.ProduceRequestTimeoutOverhead)
-	defer cancel()
+	gate := s.gate(target.NodeID)
+	epochCtx, ticket, err := gate.enter(ctx)
+	if err != nil {
+		return ProduceResult{err: err}
+	}
+
+	// Keep the per-attempt deadline on the wire so a genuinely stuck head
+	// cannot hold the gate past ProduceRequestTimeout+Overhead; caller cancels
+	// detach instead until no live request shares the agent's connection.
+	attemptCtx, cancel := context.WithTimeout(epochCtx, s.cfg.ProduceRequestTimeout+s.cfg.ProduceRequestTimeoutOverhead)
 
 	agentState := agentStateLabel(target.State)
 	s.metrics.produceDirectRequestsTotal.WithLabelValues(agentState).Inc()
@@ -116,6 +129,160 @@ func (s *KafkaDirectProducer) ProduceSync(ctx context.Context, target Agent, par
 		}
 	}()
 
+	// Buffered so an abandoned request's goroutine never blocks on send.
+	done := make(chan ProduceResult, 1)
+	go func() {
+		defer cancel()
+		res := s.request(attemptCtx, target, req)
+		if errors.Is(res.err, context.Canceled) && errors.Is(context.Cause(epochCtx), context.DeadlineExceeded) {
+			res.err = context.DeadlineExceeded
+		}
+		gate.finish(ticket)
+		done <- res
+	}()
+
+	select {
+	case res := <-done:
+		return res
+	case <-ctx.Done():
+		gate.abandon(ticket, min(3*time.Second, s.cfg.ProduceRequestTimeout))
+		return ProduceResult{err: ctx.Err()}
+	}
+}
+
+func (s *KafkaDirectProducer) gate(nodeID int32) *agentGate {
+	g, _ := s.gates.LoadOrStore(nodeID, &agentGate{})
+	return g.(*agentGate)
+}
+
+func (s *KafkaDirectProducer) abandonedInFlight(nodeID int32) bool {
+	g, ok := s.gates.Load(nodeID)
+	return ok && g.(*agentGate).isBusy()
+}
+
+func (s *KafkaDirectProducer) purgeAgents(nodeIDs []int32) {
+	for _, id := range nodeIDs {
+		s.gates.Delete(id)
+	}
+}
+
+// agentGate coordinates attempts sharing one agent's franz-go produce
+// connection. While any attempt is abandoned, new attempts wait instead of
+// queuing behind it; once no live attempt remains, cancelling epochCtx resets
+// the connection without failing any caller.
+type agentGate struct {
+	busy       atomic.Bool
+	mu         sync.Mutex
+	live       int
+	abandoned  int
+	epochCtx   context.Context
+	reset      context.CancelCauseFunc
+	drainTimer *time.Timer
+	unblocked  chan struct{}
+}
+
+type gateTicket struct {
+	abandoned bool
+	finished  bool
+}
+
+func (g *agentGate) isBusy() bool { return g.busy.Load() }
+
+func (g *agentGate) enter(ctx context.Context) (context.Context, *gateTicket, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		g.mu.Lock()
+		wait := g.unblocked
+		if wait == nil {
+			if g.epochCtx == nil {
+				g.epochCtx, g.reset = context.WithCancelCause(context.Background())
+			}
+			g.live++
+			epochCtx := g.epochCtx
+			g.mu.Unlock()
+			return epochCtx, &gateTicket{}, nil
+		}
+		g.mu.Unlock()
+
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+}
+
+func (g *agentGate) abandon(t *gateTicket, drainAfter time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if t.finished || t.abandoned {
+		return
+	}
+	t.abandoned = true
+	g.live--
+	g.abandoned++
+	if g.unblocked == nil {
+		g.unblocked = make(chan struct{})
+		g.busy.Store(true)
+	}
+	if g.live == 0 {
+		g.resetLocked(nil)
+		return
+	}
+	if g.drainTimer == nil && g.epochCtx != nil {
+		epoch := g.epochCtx
+		g.drainTimer = time.AfterFunc(drainAfter, func() {
+			g.mu.Lock()
+			if g.epochCtx == epoch {
+				g.resetLocked(context.DeadlineExceeded)
+			}
+			g.mu.Unlock()
+		})
+	}
+}
+
+func (g *agentGate) finish(t *gateTicket) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if t.finished {
+		return
+	}
+	t.finished = true
+	if t.abandoned {
+		g.abandoned--
+	} else {
+		g.live--
+	}
+	if g.abandoned == 0 && g.unblocked != nil {
+		close(g.unblocked)
+		g.unblocked = nil
+		g.busy.Store(false)
+		g.stopDrainTimerLocked()
+	}
+	if g.live == 0 && g.abandoned > 0 {
+		g.resetLocked(nil)
+	}
+}
+
+func (g *agentGate) stopDrainTimerLocked() {
+	if g.drainTimer != nil {
+		g.drainTimer.Stop()
+		g.drainTimer = nil
+	}
+}
+
+func (g *agentGate) resetLocked(cause error) {
+	g.stopDrainTimerLocked()
+	if g.reset != nil {
+		g.reset(cause)
+		g.epochCtx, g.reset = nil, nil
+	}
+}
+
+// request sends req to target; attemptCtx bounds only the wire round trip.
+func (s *KafkaDirectProducer) request(attemptCtx context.Context, target Agent, req *kmsg.ProduceRequest) ProduceResult {
 	// Uses Broker.Request (not RetriableRequest) so franz-go's internal retry
 	// loop stays out of the way: retries are owned by the caller.
 	resp, err := s.client.Broker(int(target.NodeID)).Request(attemptCtx, req)

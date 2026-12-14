@@ -169,6 +169,7 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 	lazy := NewLazyPartitionAssignmentStrategy(pool.Strategy)
 	c.demoter = NewDemoter(lazy, tracker, cfg.HealthCheck, cfg.Demoter, logger, reg)
 	c.hedger = NewHedger(trackingProducer, tracker, c.demoter, cfg.HealthCheck, cfg.Hedger, cfg.Linger, cfg.BatchMaxBytes, m, logger)
+	c.hedger.busy = directProducer.abandonedInFlight
 	c.buffer = NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, cfg.Linger, cfg.BatchMaxBytes, c.flushBatch, m, reg)
 	c.startBackgroundRefresh()
 	return c, nil
@@ -558,6 +559,7 @@ func (c *WarpstreamClient) refreshPool(trigger metadataRefreshTrigger) {
 	}
 	if len(removed) > 0 {
 		c.tracker.PurgeAgents(removed)
+		c.directProducer.purgeAgents(removed)
 	}
 	c.demoter.Refresh(c.pool.Agents())
 	c.noteAgentAddresses(beforeAddresses, membershipChanged(before, c.pool.Agents()))

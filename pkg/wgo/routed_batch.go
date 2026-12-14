@@ -1,6 +1,9 @@
 package wgo
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
 // routedBatch is the per-item behavior the generic buffer delegates to: the
 // routing key and decision, the accounting sizes, and the split/merge
@@ -34,6 +37,7 @@ var (
 type promised[W routedBatch[W]] struct {
 	item W
 	done func(ProduceResult)
+	ctx  context.Context
 }
 
 // unpromise returns the done-less item view of each promised entry.
@@ -94,7 +98,7 @@ func splitPromisedRoutedBatchByBatchMaxBytes[W routedBatch[W]](in promised[W], b
 
 	out := make([]promised[W], len(chunks))
 	for i, c := range chunks {
-		out[i] = promised[W]{item: c, done: done}
+		out[i] = promised[W]{item: c, done: done, ctx: in.ctx}
 	}
 	return out
 }

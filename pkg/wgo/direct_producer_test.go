@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -405,6 +406,128 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 				# TYPE warpstream_produce_direct_requests_failed_total counter
 				warpstream_produce_direct_requests_failed_total{agent_state="healthy",reason="unknown_broker"} 1
 			`), "warpstream_produce_direct_requests_failed_total"))
+		})
+	})
+}
+
+// TestKafkaDirectProducer_AbandonedAttempt verifies that abandoning an attempt
+// does not fail a sibling queued behind it, holds new attempts out of the wire
+// while abandoned work remains, and resets the connection once nothing live is
+// left on it.
+func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
+	const topicName = "test-topic"
+
+	setup := func(t *testing.T) (*KafkaDirectProducer, func(), *atomic.Int32) {
+		var vnet kfake.VirtualNetwork
+		cluster, clusterAddr := testkafka.CreateCluster(t, 1, topicName, testkafka.WithVirtualNetwork(&vnet))
+
+		releaseCh := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseCh) })
+		t.Cleanup(release)
+
+		var seen atomic.Int32
+		cluster.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			if seen.Add(1) == 1 {
+				cluster.SleepControl(func() { <-releaseCh })
+			}
+			return nil, nil, false
+		})
+
+		client, err := kgo.NewClient(kgo.SeedBrokers(clusterAddr), kgo.Dialer(vnet.DialContext))
+		require.NoError(t, err)
+		t.Cleanup(client.Close)
+		metaResp, err := client.Request(t.Context(), kmsg.NewPtrMetadataRequest())
+		require.NoError(t, err)
+		topicID := metaResp.(*kmsg.MetadataResponse).Topics[0].TopicID
+		producer := NewKafkaDirectProducer(client, func(string) ([16]byte, bool) { return topicID, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
+			ProduceRequestTimeout:         time.Minute,
+			ProduceRequestTimeoutOverhead: time.Second,
+		}, newMetrics(prometheus.NewPedanticRegistry()))
+		return producer, release, &seen
+	}
+
+	produce := func(producer *KafkaDirectProducer, ctx context.Context, v string) <-chan ProduceResult {
+		done := make(chan ProduceResult, 1)
+		go func() {
+			done <- producer.ProduceSync(ctx, Agent{NodeID: 0}, partitionsForTest([]*kgo.Record{{Topic: topicName, Partition: 0, Value: []byte(v), Timestamp: time.Now()}}))
+		}()
+		synctest.Wait()
+		return done
+	}
+
+	t.Run("queued sibling survives and new attempts wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			producer, release, seen := setup(t)
+			defer release()
+
+			heldCtx, cancelHeld := context.WithCancel(t.Context())
+			held := produce(producer, heldCtx, "held")
+			queued := produce(producer, t.Context(), "queued")
+
+			cancelHeld()
+			synctest.Wait()
+			require.ErrorIs(t, (<-held).error(), context.Canceled)
+			require.True(t, producer.abandonedInFlight(0))
+
+			waitCtx, cancelWait := context.WithCancel(t.Context())
+			waiting := produce(producer, waitCtx, "waiting")
+			cancelWait()
+			require.ErrorIs(t, (<-waiting).error(), context.Canceled)
+
+			release()
+			require.NoError(t, (<-queued).error())
+			synctest.Wait()
+			assert.Equal(t, int32(2), seen.Load())
+			require.False(t, producer.abandonedInFlight(0))
+		})
+	})
+
+	t.Run("resets connection once all in-flight attempts are abandoned", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			producer, release, _ := setup(t)
+			defer release()
+
+			heldCtx, cancelHeld := context.WithCancel(t.Context())
+			queuedCtx, cancelQueued := context.WithCancel(t.Context())
+			held := produce(producer, heldCtx, "held")
+			queued := produce(producer, queuedCtx, "queued")
+
+			cancelHeld()
+			synctest.Wait()
+			require.ErrorIs(t, (<-held).error(), context.Canceled)
+
+			after := produce(producer, t.Context(), "after")
+
+			cancelQueued()
+			require.ErrorIs(t, (<-queued).error(), context.Canceled)
+			require.NoError(t, (<-after).error())
+			synctest.Wait()
+			require.False(t, producer.abandonedInFlight(0))
+		})
+	})
+
+	t.Run("resets stuck head after drain grace with retriable timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			producer, release, _ := setup(t)
+			defer release()
+
+			heldCtx, cancelHeld := context.WithCancel(t.Context())
+			held := produce(producer, heldCtx, "held")
+			sibling := produce(producer, t.Context(), "sibling")
+
+			cancelHeld()
+			synctest.Wait()
+			require.ErrorIs(t, (<-held).error(), context.Canceled)
+
+			// Advance past the bounded drain grace while the held head never answers.
+			time.Sleep(4 * time.Second)
+			synctest.Wait()
+
+			siblingErr := (<-sibling).error()
+			require.Error(t, siblingErr)
+			require.True(t, getProduceResultErr(siblingErr).retriable, "got non-retriable error: %v", siblingErr)
+			require.False(t, producer.abandonedInFlight(0))
 		})
 	})
 }
