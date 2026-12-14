@@ -530,6 +530,32 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 			require.False(t, producer.abandonedInFlight(0))
 		})
 	})
+
+	t.Run("stale drain timer callback after finish does not cancel live epoch", func(t *testing.T) {
+		g := &agentGate{}
+		epoch, t1, err := g.enter(t.Context())
+		require.NoError(t, err)
+		_, t2, err := g.enter(t.Context())
+		require.NoError(t, err)
+
+		g.abandon(t1, time.Hour)
+		staleGen := g.drainGen
+		g.finish(t1)
+
+		// Simulates an AfterFunc callback that started before Stop() and
+		// acquired g.mu after finish() drained the last abandoned attempt.
+		g.onDrainTimer(staleGen)
+		require.NoError(t, epoch.Err())
+
+		// A fresh abandonment in the same epoch must also ignore the stale callback.
+		_, t3, err := g.enter(t.Context())
+		require.NoError(t, err)
+		g.abandon(t2, time.Hour)
+		g.onDrainTimer(staleGen)
+		require.NoError(t, epoch.Err())
+		g.finish(t2)
+		g.finish(t3)
+	})
 }
 
 // partitionsForTest groups records by (topic, partition) and encodes each into

@@ -178,6 +178,7 @@ type agentGate struct {
 	epochCtx   context.Context
 	reset      context.CancelCauseFunc
 	drainTimer *time.Timer
+	drainGen   uint64
 	unblocked  chan struct{}
 }
 
@@ -232,15 +233,20 @@ func (g *agentGate) abandon(t *gateTicket, drainAfter time.Duration) {
 		return
 	}
 	if g.drainTimer == nil && g.epochCtx != nil {
-		epoch := g.epochCtx
+		g.drainGen++
+		gen := g.drainGen
 		g.drainTimer = time.AfterFunc(drainAfter, func() {
-			g.mu.Lock()
-			if g.epochCtx == epoch {
-				g.resetLocked(context.DeadlineExceeded)
-			}
-			g.mu.Unlock()
+			g.onDrainTimer(gen)
 		})
 	}
+}
+
+func (g *agentGate) onDrainTimer(gen uint64) {
+	g.mu.Lock()
+	if g.drainGen == gen && g.abandoned > 0 {
+		g.resetLocked(context.DeadlineExceeded)
+	}
+	g.mu.Unlock()
 }
 
 func (g *agentGate) finish(t *gateTicket) {
@@ -255,7 +261,7 @@ func (g *agentGate) finish(t *gateTicket) {
 	} else {
 		g.live--
 	}
-	if g.abandoned == 0 && g.unblocked != nil {
+	if g.abandoned == 0 && (g.epochCtx != nil || g.live == 0) && g.unblocked != nil {
 		close(g.unblocked)
 		g.unblocked = nil
 		g.busy.Store(false)
@@ -267,6 +273,7 @@ func (g *agentGate) finish(t *gateTicket) {
 }
 
 func (g *agentGate) stopDrainTimerLocked() {
+	g.drainGen++
 	if g.drainTimer != nil {
 		g.drainTimer.Stop()
 		g.drainTimer = nil
