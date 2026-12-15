@@ -434,7 +434,8 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 			return nil, nil, false
 		})
 
-		client, err := kgo.NewClient(kgo.SeedBrokers(clusterAddr), kgo.Dialer(vnet.DialContext))
+		disconnects := &gateDisconnectHook{}
+		client, err := kgo.NewClient(kgo.SeedBrokers(clusterAddr), kgo.Dialer(vnet.DialContext), kgo.WithHooks(disconnects))
 		require.NoError(t, err)
 		t.Cleanup(client.Close)
 		metaResp, err := client.Request(t.Context(), kmsg.NewPtrMetadataRequest())
@@ -444,6 +445,7 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 			ProduceRequestTimeout:         time.Minute,
 			ProduceRequestTimeoutOverhead: time.Second,
 		}, newMetrics(prometheus.NewPedanticRegistry()))
+		disconnects.producer.Store(producer)
 		return producer, release, &seen
 	}
 
@@ -679,6 +681,85 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 		_, ok := producer.gates.Load(int32(2))
 		require.False(t, ok)
 	})
+
+	t.Run("post-reset request waits for dying connection teardown before admission", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var vnet kfake.VirtualNetwork
+			cluster, clusterAddr := testkafka.CreateCluster(t, 1, topicName, testkafka.WithVirtualNetwork(&vnet))
+
+			releaseBrokerCh := make(chan struct{})
+			releaseBroker := sync.OnceFunc(func() { close(releaseBrokerCh) })
+			t.Cleanup(releaseBroker)
+
+			var seen atomic.Int32
+			cluster.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+				cluster.KeepControl()
+				if seen.Add(1) == 1 {
+					cluster.SleepControl(func() { <-releaseBrokerCh })
+				}
+				return nil, nil, false
+			})
+
+			inReadHook := make(chan struct{})
+			releaseReadHookCh := make(chan struct{})
+			releaseReadHook := sync.OnceFunc(func() { close(releaseReadHookCh) })
+			t.Cleanup(releaseReadHook)
+
+			readHook := brokerReadHookFunc(func(_ kgo.BrokerMetadata, key int16, _ int, _, _ time.Duration, err error) {
+				if key == int16(kmsg.Produce) && err != nil {
+					close(inReadHook)
+					<-releaseReadHookCh
+				}
+			})
+
+			disconnects := &gateDisconnectHook{}
+			client, err := kgo.NewClient(
+				kgo.SeedBrokers(clusterAddr),
+				kgo.Dialer(vnet.DialContext),
+				kgo.WithHooks(readHook, disconnects),
+			)
+			require.NoError(t, err)
+			t.Cleanup(client.Close)
+
+			metaResp, err := client.Request(t.Context(), kmsg.NewPtrMetadataRequest())
+			require.NoError(t, err)
+			topicID := metaResp.(*kmsg.MetadataResponse).Topics[0].TopicID
+			producer := NewKafkaDirectProducer(client, func(string) ([16]byte, bool) { return topicID, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
+				ProduceRequestTimeout:         time.Minute,
+				ProduceRequestTimeoutOverhead: time.Second,
+			}, newMetrics(prometheus.NewPedanticRegistry()))
+			disconnects.producer.Store(producer)
+			t.Cleanup(producer.close)
+
+			heldCtx, cancelHeld := context.WithCancel(t.Context())
+			held := produce(producer, heldCtx, "held")
+
+			cancelHeld()
+			synctest.Wait()
+			require.ErrorIs(t, (<-held).error(), context.Canceled)
+
+			// Trigger the drain-grace reset; OnBrokerRead pauses right before cxn.die().
+			time.Sleep(abandonedDrainGrace)
+			synctest.Wait()
+			<-inReadHook
+
+			// Submit a fresh produce while the canceled response reader has not yet called cxn.die().
+			after := produce(producer, t.Context(), "after")
+			synctest.Wait()
+			require.Empty(t, after, "admitted before the reset connection was torn down")
+
+			releaseReadHook()
+			releaseBroker()
+
+			require.NoError(t, (<-after).error())
+		})
+	})
+}
+
+type brokerReadHookFunc func(meta kgo.BrokerMetadata, key int16, bytesRead int, readWait, timeToRead time.Duration, err error)
+
+func (f brokerReadHookFunc) OnBrokerRead(meta kgo.BrokerMetadata, key int16, bytesRead int, readWait, timeToRead time.Duration, err error) {
+	f(meta, key, bytesRead, readWait, timeToRead, err)
 }
 
 // partitionsForTest groups records by (topic, partition) and encodes each into

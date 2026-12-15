@@ -121,7 +121,8 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 		return nil, fmt.Errorf("invalid warpstream client config: %w", err)
 	}
 
-	kgoClient, err := newKgoClient(cfg, logger, reg)
+	disconnects := &gateDisconnectHook{}
+	kgoClient, err := newKgoClient(cfg, logger, reg, disconnects)
 	if err != nil {
 		return nil, fmt.Errorf("creating kgo client: %w", err)
 	}
@@ -139,6 +140,7 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 	tracker := NewCachedAgentStatsTracker(NewObservedAgentStatsTracker(innerTracker, m), cfg.ClusterStatsTTL)
 
 	directProducer := NewKafkaDirectProducer(kgoClient, pool.TopicID, ProduceAPIVersion, cfg.DirectProducer, m)
+	disconnects.producer.Store(directProducer)
 	// Tracker observes each per-attempt outcome directly. Cross-agent
 	// retry is handled by the Hedger as part of its per-call wave loop,
 	// so the agent stats here reflect per-attempt quality and the Hedger
@@ -794,7 +796,7 @@ func recordErrFromResult(res ProduceResult, topic string, partition int32) error
 // newKgoClient constructs the kgo.Client used by the WarpstreamClient for
 // connection management and metadata. It wires the kprom transport-metrics
 // hook (registered on reg) alongside any caller hooks from cfg.
-func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kgo.Client, error) {
+func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer, extraHooks ...kgo.Hook) (*kgo.Client, error) {
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Address...),
 		kgo.ClientID(cfg.ClientID),
@@ -841,7 +843,7 @@ func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kg
 	// kprom tracks the transport-level metrics. The filtering registerer drops
 	// the producer-state metrics this client tracks itself. Caller hooks are appended on top.
 	kpromMetrics := newKpromMetrics(newFilteringRegisterer(reg, kpromProducerStateMetricNames...))
-	hooks := append([]kgo.Hook{kpromMetrics}, cfg.Hooks...)
+	hooks := append(append([]kgo.Hook{kpromMetrics}, extraHooks...), cfg.Hooks...)
 	opts = append(opts, kgo.WithHooks(hooks...))
 
 	return kgo.NewClient(opts...)

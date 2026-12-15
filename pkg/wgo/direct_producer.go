@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,10 @@ const (
 	// abandonedDrainGrace bounds how long an abandoned attempt may drain before
 	// resetting epochCtx.
 	abandonedDrainGrace = 3 * time.Second
+
+	// resetDisconnectWait bounds how long a reset gate waits for franz-go to
+	// tear down the reset connection before reopening admission anyway.
+	resetDisconnectWait = 500 * time.Millisecond
 )
 
 // DirectProducer produces pre-encoded partitions to a specific Warpstream agent
@@ -249,6 +254,11 @@ type agentGate struct {
 	drainDeadline time.Time
 	drainGen      uint64
 	resetDone     chan struct{}
+	// awaitDisconnect holds a reset gate closed until franz-go reports the
+	// agent's connection torn down (or reopenTimer expires), so attempts
+	// admitted after a reset never land on the connection that is dying.
+	awaitDisconnect bool
+	reopenTimer     *time.Timer
 }
 
 type gateTicket struct {
@@ -359,12 +369,7 @@ func (g *agentGate) finish(t *gateTicket) {
 		g.live--
 	}
 	if g.resetDone != nil {
-		if g.live == 0 && len(g.abandoned) == 0 {
-			close(g.resetDone)
-			g.resetDone = nil
-			g.busy.Store(false)
-			g.stopDrainTimerLocked()
-		}
+		g.maybeReopenLocked()
 		return
 	}
 	if len(g.abandoned) == 0 {
@@ -411,7 +416,51 @@ func (g *agentGate) resetLocked() {
 		g.epochCtx, g.reset = nil, nil
 	}
 	if g.resetDone == nil && (g.live > 0 || len(g.abandoned) > 0) {
-		g.resetDone = make(chan struct{})
+		done := make(chan struct{})
+		g.resetDone, g.awaitDisconnect = done, true
+		g.reopenTimer = time.AfterFunc(resetDisconnectWait, func() {
+			g.mu.Lock()
+			if g.resetDone == done {
+				g.awaitDisconnect = false
+				g.maybeReopenLocked()
+			}
+			g.mu.Unlock()
+		})
+	}
+}
+
+// disconnected records that franz-go tore down a connection to this agent.
+func (g *agentGate) disconnected() {
+	g.mu.Lock()
+	g.awaitDisconnect = false
+	g.maybeReopenLocked()
+	g.mu.Unlock()
+}
+
+// maybeReopenLocked reopens admission once the reset epoch has drained and its
+// connection is gone.
+func (g *agentGate) maybeReopenLocked() {
+	if g.resetDone == nil || g.live > 0 || len(g.abandoned) > 0 || g.awaitDisconnect {
+		return
+	}
+	g.reopenTimer.Stop()
+	close(g.resetDone)
+	g.resetDone = nil
+	g.busy.Store(false)
+	g.stopDrainTimerLocked()
+}
+
+// gateDisconnectHook forwards franz-go connection teardowns to the producer's
+// agent gates. It is installed on the kgo.Client before the producer exists.
+type gateDisconnectHook struct {
+	producer atomic.Pointer[KafkaDirectProducer]
+}
+
+func (h *gateDisconnectHook) OnBrokerDisconnect(meta kgo.BrokerMetadata, _ net.Conn) {
+	if p := h.producer.Load(); p != nil {
+		if g, ok := p.gates.Load(meta.NodeID); ok {
+			g.(*agentGate).disconnected()
+		}
 	}
 }
 
