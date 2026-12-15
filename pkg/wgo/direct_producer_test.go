@@ -411,9 +411,9 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 }
 
 // TestKafkaDirectProducer_AbandonedAttempt verifies that abandoning an attempt
-// does not fail a sibling queued behind it, holds new attempts out of the wire
-// while abandoned work remains, and resets the connection once nothing live is
-// left on it.
+// does not fail siblings sharing the connection, lets new attempts pipeline on
+// the live epoch while signaling busy, keeps healthy connections alive across
+// sole abandonments, and resets stuck heads after the bounded drain grace.
 func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 	const topicName = "test-topic"
 
@@ -456,7 +456,7 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 		return done
 	}
 
-	t.Run("queued sibling survives and new attempts wait", func(t *testing.T) {
+	t.Run("queued sibling and pipelined attempt survive abandonment", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			producer, release, seen := setup(t)
 			defer release()
@@ -470,20 +470,18 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 			require.ErrorIs(t, (<-held).error(), context.Canceled)
 			require.True(t, producer.abandonedInFlight(0))
 
-			waitCtx, cancelWait := context.WithCancel(t.Context())
-			waiting := produce(producer, waitCtx, "waiting")
-			cancelWait()
-			require.ErrorIs(t, (<-waiting).error(), context.Canceled)
+			pipelined := produce(producer, t.Context(), "pipelined")
 
 			release()
 			require.NoError(t, (<-queued).error())
+			require.NoError(t, (<-pipelined).error())
 			synctest.Wait()
-			assert.Equal(t, int32(2), seen.Load())
+			assert.Equal(t, int32(3), seen.Load())
 			require.False(t, producer.abandonedInFlight(0))
 		})
 	})
 
-	t.Run("resets connection once all in-flight attempts are abandoned", func(t *testing.T) {
+	t.Run("resets stuck connection after full drain grace when all in-flight attempts are abandoned", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			producer, release, _ := setup(t)
 			defer release()
@@ -494,16 +492,27 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 			queued := produce(producer, queuedCtx, "queued")
 
 			cancelHeld()
+			abandonedAt := time.Now()
 			synctest.Wait()
 			require.ErrorIs(t, (<-held).error(), context.Canceled)
 
-			after := produce(producer, t.Context(), "after")
-
 			cancelQueued()
+			synctest.Wait()
 			require.ErrorIs(t, (<-queued).error(), context.Canceled)
-			require.NoError(t, (<-after).error())
+			// Abandoning the last live attempt keeps the connection alive until abandonedDrainGrace.
+			require.True(t, producer.abandonedInFlight(0))
+
+			time.Sleep(abandonedDrainGrace - time.Millisecond)
+			synctest.Wait()
+			require.True(t, producer.abandonedInFlight(0))
+
+			time.Sleep(2 * time.Millisecond)
 			synctest.Wait()
 			require.False(t, producer.abandonedInFlight(0))
+
+			after := produce(producer, t.Context(), "after")
+			require.NoError(t, (<-after).error())
+			assert.GreaterOrEqual(t, time.Since(abandonedAt), abandonedDrainGrace)
 		})
 	})
 
@@ -520,8 +529,7 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 			synctest.Wait()
 			require.ErrorIs(t, (<-held).error(), context.Canceled)
 
-			// Advance past the bounded drain grace while the held head never answers.
-			time.Sleep(4 * time.Second)
+			time.Sleep(abandonedDrainGrace)
 			synctest.Wait()
 
 			siblingErr := (<-sibling).error()
@@ -555,6 +563,68 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 		require.NoError(t, epoch.Err())
 		g.finish(t2)
 		g.finish(t3)
+	})
+
+	t.Run("overlapping abandonments advance drain deadline without resetting epoch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := &agentGate{}
+			epoch, t1, err := g.enter(t.Context())
+			require.NoError(t, err)
+			_, t2, err := g.enter(t.Context())
+			require.NoError(t, err)
+
+			g.abandon(t1, 3*time.Second)
+			time.Sleep(2 * time.Second)
+			g.abandon(t2, 3*time.Second)
+			g.finish(t1)
+
+			// Past t1's original 3s deadline, t2 still has 2s of grace left.
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			require.NoError(t, epoch.Err())
+			require.True(t, g.isBusy())
+
+			g.finish(t2)
+			require.NoError(t, epoch.Err())
+			require.False(t, g.isBusy())
+
+			nextEpoch, t3, err := g.enter(t.Context())
+			require.NoError(t, err)
+			assert.Same(t, epoch, nextEpoch)
+			g.finish(t3)
+		})
+	})
+
+	t.Run("admissions pause while reset epoch unwinds", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := &agentGate{}
+			epoch, t1, err := g.enter(t.Context())
+			require.NoError(t, err)
+
+			g.abandon(t1, time.Second)
+			time.Sleep(time.Second)
+			synctest.Wait()
+			require.ErrorIs(t, context.Cause(epoch), context.DeadlineExceeded)
+
+			entered := make(chan context.Context, 1)
+			go func() {
+				next, t2, enterErr := g.enter(t.Context())
+				require.NoError(t, enterErr)
+				entered <- next
+				g.finish(t2)
+			}()
+			synctest.Wait()
+			select {
+			case <-entered:
+				t.Fatal("enter admitted before reset epoch unwound")
+			default:
+			}
+
+			g.finish(t1)
+			nextEpoch := <-entered
+			assert.NotSame(t, epoch, nextEpoch)
+			require.NoError(t, nextEpoch.Err())
+		})
 	})
 }
 

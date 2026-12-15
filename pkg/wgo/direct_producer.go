@@ -12,6 +12,12 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
+const (
+	// abandonedDrainGrace bounds how long an abandoned attempt may drain before
+	// resetting epochCtx.
+	abandonedDrainGrace = 3 * time.Second
+)
+
 // DirectProducer produces pre-encoded partitions to a specific Warpstream agent
 // by its Kafka NodeID. Implementations must be safe for concurrent use. The wire
 // request is assembled at the lowest layer (KafkaDirectProducer) from the
@@ -67,6 +73,10 @@ type KafkaDirectProducer struct {
 	// gates holds a *agentGate per agent NodeID.
 	gates sync.Map
 
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	wg          sync.WaitGroup
+
 	// onProduceResponse is a generic post-response hook invoked after
 	// broker.Request returns and before the response is propagated up
 	// the chain. The hook receives the per-attempt ctx, the response (may
@@ -78,7 +88,16 @@ type KafkaDirectProducer struct {
 // NewKafkaDirectProducer returns a KafkaDirectProducer backed by client.
 // topicID resolves a topic name to its Kafka UUID at request-build time.
 func NewKafkaDirectProducer(client *kgo.Client, topicID func(string) ([16]byte, bool), version int16, cfg KafkaDirectProducerConfig, m *metrics) *KafkaDirectProducer {
-	return &KafkaDirectProducer{client: client, topicID: topicID, version: version, cfg: cfg, metrics: m}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	return &KafkaDirectProducer{
+		client:      client,
+		topicID:     topicID,
+		version:     version,
+		cfg:         cfg,
+		metrics:     m,
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
+	}
 }
 
 // ProduceSync implements DirectProducer.
@@ -97,7 +116,7 @@ func (s *KafkaDirectProducer) ProduceSync(ctx context.Context, target Agent, par
 
 	// Keep the per-attempt deadline on the wire so a genuinely stuck head
 	// cannot hold the gate past ProduceRequestTimeout+Overhead; caller cancels
-	// detach instead until no live request shares the agent's connection.
+	// detach instead and drain within the bounded grace before resetting.
 	attemptCtx, cancel := context.WithTimeout(epochCtx, s.cfg.ProduceRequestTimeout+s.cfg.ProduceRequestTimeoutOverhead)
 
 	agentState := agentStateLabel(target.State)
@@ -131,7 +150,9 @@ func (s *KafkaDirectProducer) ProduceSync(ctx context.Context, target Agent, par
 
 	// Buffered so an abandoned request's goroutine never blocks on send.
 	done := make(chan ProduceResult, 1)
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
 		defer cancel()
 		res := s.request(attemptCtx, target, req)
 		if errors.Is(res.err, context.Canceled) && errors.Is(context.Cause(epochCtx), context.DeadlineExceeded) {
@@ -145,13 +166,13 @@ func (s *KafkaDirectProducer) ProduceSync(ctx context.Context, target Agent, par
 	case res := <-done:
 		return res
 	case <-ctx.Done():
-		gate.abandon(ticket, min(3*time.Second, s.cfg.ProduceRequestTimeout))
+		gate.abandon(ticket, min(abandonedDrainGrace, s.cfg.ProduceRequestTimeout))
 		return ProduceResult{err: ctx.Err()}
 	}
 }
 
 func (s *KafkaDirectProducer) gate(nodeID int32) *agentGate {
-	g, _ := s.gates.LoadOrStore(nodeID, &agentGate{})
+	g, _ := s.gates.LoadOrStore(nodeID, &agentGate{parent: s.closeCtx})
 	return g.(*agentGate)
 }
 
@@ -166,25 +187,44 @@ func (s *KafkaDirectProducer) purgeAgents(nodeIDs []int32) {
 	}
 }
 
+// close cancels any abandoned wire requests and waits for their goroutines to
+// exit so none outlive WarpstreamClient.Close.
+func (s *KafkaDirectProducer) close() {
+	s.closeCancel()
+	s.wg.Wait()
+	s.gates.Range(func(_, v any) bool {
+		g := v.(*agentGate)
+		g.mu.Lock()
+		g.stopDrainTimerLocked()
+		g.mu.Unlock()
+		return true
+	})
+}
+
 // agentGate coordinates attempts sharing one agent's franz-go produce
-// connection. While any attempt is abandoned, new attempts wait instead of
-// queuing behind it; once no live attempt remains, cancelling epochCtx resets
-// the connection without failing any caller.
+// connection. Caller cancels abandon an attempt instead of tearing down the
+// shared connection so live siblings keep running and healthy sockets stay
+// open. New attempts keep pipelining on the live epoch while abandoned attempts
+// drain; only when an abandoned attempt outlives its bounded drain grace does
+// the gate reset epochCtx and pause admissions until the reset epoch unwinds.
 type agentGate struct {
-	busy       atomic.Bool
-	mu         sync.Mutex
-	live       int
-	abandoned  int
-	epochCtx   context.Context
-	reset      context.CancelCauseFunc
-	drainTimer *time.Timer
-	drainGen   uint64
-	unblocked  chan struct{}
+	parent        context.Context
+	busy          atomic.Bool
+	mu            sync.Mutex
+	live          int
+	abandoned     []*gateTicket
+	epochCtx      context.Context
+	reset         context.CancelCauseFunc
+	drainTimer    *time.Timer
+	drainDeadline time.Time
+	drainGen      uint64
+	resetDone     chan struct{}
 }
 
 type gateTicket struct {
 	abandoned bool
 	finished  bool
+	drainAt   time.Time
 }
 
 func (g *agentGate) isBusy() bool { return g.busy.Load() }
@@ -195,10 +235,14 @@ func (g *agentGate) enter(ctx context.Context) (context.Context, *gateTicket, er
 			return nil, nil, err
 		}
 		g.mu.Lock()
-		wait := g.unblocked
+		wait := g.resetDone
 		if wait == nil {
 			if g.epochCtx == nil {
-				g.epochCtx, g.reset = context.WithCancelCause(context.Background())
+				parent := g.parent
+				if parent == nil {
+					parent = context.Background()
+				}
+				g.epochCtx, g.reset = context.WithCancelCause(parent)
 			}
 			g.live++
 			epochCtx := g.epochCtx
@@ -222,29 +266,44 @@ func (g *agentGate) abandon(t *gateTicket, drainAfter time.Duration) {
 		return
 	}
 	t.abandoned = true
+	t.drainAt = time.Now().Add(drainAfter)
 	g.live--
-	g.abandoned++
-	if g.unblocked == nil {
-		g.unblocked = make(chan struct{})
-		g.busy.Store(true)
-	}
-	if g.live == 0 {
-		g.resetLocked(nil)
+	g.abandoned = append(g.abandoned, t)
+	g.busy.Store(true)
+	g.rearmDrainTimerLocked()
+}
+
+func (g *agentGate) rearmDrainTimerLocked() {
+	if g.epochCtx == nil || g.epochCtx.Err() != nil || len(g.abandoned) == 0 {
+		g.stopDrainTimerLocked()
 		return
 	}
-	if g.drainTimer == nil && g.epochCtx != nil {
-		g.drainGen++
-		gen := g.drainGen
-		g.drainTimer = time.AfterFunc(drainAfter, func() {
-			g.onDrainTimer(gen)
-		})
+	earliest := g.abandoned[0].drainAt
+	for _, t := range g.abandoned[1:] {
+		if t.drainAt.Before(earliest) {
+			earliest = t.drainAt
+		}
 	}
+	if g.drainTimer != nil && g.drainDeadline.Equal(earliest) {
+		return
+	}
+	after := time.Until(earliest)
+	if after <= 0 {
+		g.resetLocked()
+		return
+	}
+	g.stopDrainTimerLocked()
+	g.drainDeadline = earliest
+	gen := g.drainGen
+	g.drainTimer = time.AfterFunc(after, func() {
+		g.onDrainTimer(gen)
+	})
 }
 
 func (g *agentGate) onDrainTimer(gen uint64) {
 	g.mu.Lock()
-	if g.drainGen == gen && g.abandoned > 0 {
-		g.resetLocked(context.DeadlineExceeded)
+	if g.drainGen == gen && g.epochCtx != nil && len(g.abandoned) > 0 {
+		g.resetLocked()
 	}
 	g.mu.Unlock()
 }
@@ -257,19 +316,33 @@ func (g *agentGate) finish(t *gateTicket) {
 	}
 	t.finished = true
 	if t.abandoned {
-		g.abandoned--
+		for i, a := range g.abandoned {
+			if a == t {
+				last := len(g.abandoned) - 1
+				g.abandoned[i] = g.abandoned[last]
+				g.abandoned[last] = nil
+				g.abandoned = g.abandoned[:last]
+				break
+			}
+		}
 	} else {
 		g.live--
 	}
-	if g.abandoned == 0 && (g.epochCtx != nil || g.live == 0) && g.unblocked != nil {
-		close(g.unblocked)
-		g.unblocked = nil
+	if g.resetDone != nil {
+		if g.live == 0 && len(g.abandoned) == 0 {
+			close(g.resetDone)
+			g.resetDone = nil
+			g.busy.Store(false)
+			g.stopDrainTimerLocked()
+		}
+		return
+	}
+	if len(g.abandoned) == 0 {
 		g.busy.Store(false)
 		g.stopDrainTimerLocked()
+		return
 	}
-	if g.live == 0 && g.abandoned > 0 {
-		g.resetLocked(nil)
-	}
+	g.rearmDrainTimerLocked()
 }
 
 func (g *agentGate) stopDrainTimerLocked() {
@@ -278,13 +351,17 @@ func (g *agentGate) stopDrainTimerLocked() {
 		g.drainTimer.Stop()
 		g.drainTimer = nil
 	}
+	g.drainDeadline = time.Time{}
 }
 
-func (g *agentGate) resetLocked(cause error) {
+func (g *agentGate) resetLocked() {
 	g.stopDrainTimerLocked()
 	if g.reset != nil {
-		g.reset(cause)
+		g.reset(context.DeadlineExceeded)
 		g.epochCtx, g.reset = nil, nil
+	}
+	if g.resetDone == nil && (g.live > 0 || len(g.abandoned) > 0) {
+		g.resetDone = make(chan struct{})
 	}
 }
 

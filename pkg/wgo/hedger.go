@@ -141,8 +141,8 @@ type Hedger struct {
 	// flushes never recurse into this Hedger.
 	hedgeBuffer *ClusterBuffer[routedEncodedTopicPartitionRecords]
 
-	// busy reports whether an agent holds an abandoned attempt, so new
-	// attempts to it would wait behind it. Nil means never.
+	// busy reports whether an agent holds an abandoned attempt on its
+	// connection. Nil means never.
 	busy func(nodeID int32) bool
 }
 
@@ -695,7 +695,8 @@ func (h *Hedger) shouldHedge(now time.Time, primaryID int32, partitions []routed
 		return hedgeDecision{}
 	}
 
-	// A primary queued behind an abandoned attempt: race a fallback now.
+	// An abandoned attempt is still draining on primaryID's connection:
+	// race a fallback now instead of waiting behind it on the socket.
 	if h.isBusy(primaryID) {
 		return hedgeDecision{eligible: true, cause: hedgeCauseLatency}
 	}

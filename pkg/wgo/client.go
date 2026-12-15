@@ -408,6 +408,7 @@ func (c *WarpstreamClient) Close() {
 		c.refreshWG.Wait()
 		c.buffer.Close()
 		c.hedger.Close()
+		c.directProducer.close()
 		c.kc.Close()
 	})
 }
