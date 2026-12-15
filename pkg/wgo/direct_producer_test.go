@@ -626,6 +626,37 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 			require.NoError(t, nextEpoch.Err())
 		})
 	})
+
+	t.Run("retiring a purged gate cancels its epoch when idle or after draining", func(t *testing.T) {
+		g := &agentGate{}
+		epoch, t1, err := g.enter(t.Context())
+		require.NoError(t, err)
+		g.finish(t1)
+
+		g.retire()
+		require.ErrorIs(t, epoch.Err(), context.Canceled)
+
+		g2 := &agentGate{}
+		epoch2, t2, err := g2.enter(t.Context())
+		require.NoError(t, err)
+		g2.retire()
+		require.NoError(t, epoch2.Err())
+		g2.finish(t2)
+		require.ErrorIs(t, epoch2.Err(), context.Canceled)
+	})
+
+	t.Run("produce after close is rejected without starting a worker", func(t *testing.T) {
+		producer := NewKafkaDirectProducer(nil, func(string) ([16]byte, bool) { return [16]byte{}, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
+			ProduceRequestTimeout:         time.Second,
+			ProduceRequestTimeoutOverhead: time.Second,
+		}, newMetrics(prometheus.NewPedanticRegistry()))
+		producer.close()
+
+		res := producer.ProduceSync(t.Context(), Agent{NodeID: 0}, partitionsForTest([]*kgo.Record{{
+			Topic: topicName, Partition: 0, Value: []byte("v"), Timestamp: time.Now(),
+		}}))
+		require.ErrorIs(t, res.error(), kgo.ErrClientClosed)
+	})
 }
 
 // partitionsForTest groups records by (topic, partition) and encodes each into

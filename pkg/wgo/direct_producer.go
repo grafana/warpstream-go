@@ -73,6 +73,8 @@ type KafkaDirectProducer struct {
 	// gates holds a *agentGate per agent NodeID.
 	gates sync.Map
 
+	closeMu     sync.RWMutex
+	closed      bool
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
 	wg          sync.WaitGroup
@@ -150,7 +152,11 @@ func (s *KafkaDirectProducer) ProduceSync(ctx context.Context, target Agent, par
 
 	// Buffered so an abandoned request's goroutine never blocks on send.
 	done := make(chan ProduceResult, 1)
-	s.wg.Add(1)
+	if !s.tryAddWorker() {
+		cancel()
+		gate.finish(ticket)
+		return ProduceResult{err: &wireError{err: kgo.ErrClientClosed}}
+	}
 	go func() {
 		defer s.wg.Done()
 		defer cancel()
@@ -181,16 +187,31 @@ func (s *KafkaDirectProducer) abandonedInFlight(nodeID int32) bool {
 	return ok && g.(*agentGate).isBusy()
 }
 
+func (s *KafkaDirectProducer) tryAddWorker() bool {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed {
+		return false
+	}
+	s.wg.Add(1)
+	return true
+}
+
 func (s *KafkaDirectProducer) purgeAgents(nodeIDs []int32) {
 	for _, id := range nodeIDs {
-		s.gates.Delete(id)
+		if v, ok := s.gates.LoadAndDelete(id); ok {
+			v.(*agentGate).retire()
+		}
 	}
 }
 
 // close cancels any abandoned wire requests and waits for their goroutines to
 // exit so none outlive WarpstreamClient.Close.
 func (s *KafkaDirectProducer) close() {
+	s.closeMu.Lock()
+	s.closed = true
 	s.closeCancel()
+	s.closeMu.Unlock()
 	s.wg.Wait()
 	s.gates.Range(func(_, v any) bool {
 		g := v.(*agentGate)
@@ -211,6 +232,7 @@ type agentGate struct {
 	parent        context.Context
 	busy          atomic.Bool
 	mu            sync.Mutex
+	retired       bool
 	live          int
 	abandoned     []*gateTicket
 	epochCtx      context.Context
@@ -340,9 +362,29 @@ func (g *agentGate) finish(t *gateTicket) {
 	if len(g.abandoned) == 0 {
 		g.busy.Store(false)
 		g.stopDrainTimerLocked()
+		if g.retired && g.live == 0 {
+			g.cancelEpochLocked()
+		}
 		return
 	}
 	g.rearmDrainTimerLocked()
+}
+
+func (g *agentGate) retire() {
+	g.mu.Lock()
+	g.retired = true
+	if g.live == 0 && len(g.abandoned) == 0 {
+		g.stopDrainTimerLocked()
+		g.cancelEpochLocked()
+	}
+	g.mu.Unlock()
+}
+
+func (g *agentGate) cancelEpochLocked() {
+	if g.reset != nil {
+		g.reset(context.Canceled)
+		g.epochCtx, g.reset = nil, nil
+	}
 }
 
 func (g *agentGate) stopDrainTimerLocked() {
