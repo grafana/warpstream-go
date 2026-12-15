@@ -657,6 +657,28 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 		}}))
 		require.ErrorIs(t, res.error(), kgo.ErrClientClosed)
 	})
+
+	t.Run("retainAgents sweeps gates recreated for departed agents", func(t *testing.T) {
+		producer := NewKafkaDirectProducer(nil, func(string) ([16]byte, bool) { return [16]byte{}, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
+			ProduceRequestTimeout:         time.Second,
+			ProduceRequestTimeoutOverhead: time.Second,
+		}, newMetrics(prometheus.NewPedanticRegistry()))
+		defer producer.close()
+
+		keepEpoch, keepTicket, err := producer.gate(1).enter(t.Context())
+		require.NoError(t, err)
+		producer.gate(1).finish(keepTicket)
+
+		staleEpoch, staleTicket, err := producer.gate(2).enter(t.Context())
+		require.NoError(t, err)
+		producer.gate(2).finish(staleTicket)
+
+		producer.retainAgents([]int32{1})
+		require.NoError(t, keepEpoch.Err())
+		require.ErrorIs(t, staleEpoch.Err(), context.Canceled)
+		_, ok := producer.gates.Load(int32(2))
+		require.False(t, ok)
+	})
 }
 
 // partitionsForTest groups records by (topic, partition) and encodes each into

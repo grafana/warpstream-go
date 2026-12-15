@@ -560,10 +560,11 @@ func (c *WarpstreamClient) refreshPool(trigger metadataRefreshTrigger) {
 	}
 	if len(removed) > 0 {
 		c.tracker.PurgeAgents(removed)
-		c.directProducer.purgeAgents(removed)
 	}
-	c.demoter.Refresh(c.pool.Agents())
-	c.noteAgentAddresses(beforeAddresses, membershipChanged(before, c.pool.Agents()))
+	agents := c.pool.Agents()
+	c.directProducer.retainAgents(agents)
+	c.demoter.Refresh(agents)
+	c.noteAgentAddresses(beforeAddresses, membershipChanged(before, agents))
 	// Nudge so a stand-in does not wait for the next periodic tick. Produce does
 	// not block. The refresh loop paces the follow-up.
 	c.noteLeaderDrops(dropped, true)

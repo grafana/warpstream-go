@@ -197,12 +197,20 @@ func (s *KafkaDirectProducer) tryAddWorker() bool {
 	return true
 }
 
-func (s *KafkaDirectProducer) purgeAgents(nodeIDs []int32) {
-	for _, id := range nodeIDs {
-		if v, ok := s.gates.LoadAndDelete(id); ok {
-			v.(*agentGate).retire()
-		}
+func (s *KafkaDirectProducer) retainAgents(currentAgents []int32) {
+	current := make(map[int32]struct{}, len(currentAgents))
+	for _, id := range currentAgents {
+		current[id] = struct{}{}
 	}
+	s.gates.Range(func(k, _ any) bool {
+		id := k.(int32)
+		if _, ok := current[id]; !ok {
+			if v, ok := s.gates.LoadAndDelete(id); ok {
+				v.(*agentGate).retire()
+			}
+		}
+		return true
+	})
 }
 
 // close cancels any abandoned wire requests and waits for their goroutines to
