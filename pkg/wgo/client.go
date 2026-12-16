@@ -124,8 +124,8 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 		return nil, fmt.Errorf("invalid warpstream client config: %w", err)
 	}
 
-	disconnects := &gateDisconnectHook{}
-	kgoClient, err := newKgoClient(cfg, logger, reg, disconnects)
+	conns := &connTracker{}
+	kgoClient, err := newKgoClient(cfg, logger, reg, conns)
 	if err != nil {
 		return nil, fmt.Errorf("creating kgo client: %w", err)
 	}
@@ -142,8 +142,7 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 	innerTracker := NewAverageAgentStatsTracker()
 	tracker := NewCachedAgentStatsTracker(NewObservedAgentStatsTracker(innerTracker, m), cfg.ClusterStatsTTL)
 
-	directProducer := NewKafkaDirectProducer(kgoClient, pool.TopicID, ProduceAPIVersion, cfg.DirectProducer, m)
-	disconnects.producer.Store(directProducer)
+	directProducer := newKafkaDirectProducer(kgoClient, conns, pool.TopicID, ProduceAPIVersion, cfg.DirectProducer, m)
 	// Tracker observes each per-attempt outcome directly. Cross-agent
 	// retry is handled by the Hedger as part of its per-call wave loop,
 	// so the agent stats here reflect per-attempt quality and the Hedger
@@ -248,6 +247,26 @@ func (c *WarpstreamClient) Produce(ctx context.Context, record *kgo.Record, prom
 // kgo.ErrMaxBuffered.
 func (c *WarpstreamClient) TryProduce(ctx context.Context, record *kgo.Record, promise func(*kgo.Record, error)) {
 	c.Produce(ctx, record, promise)
+}
+
+var errRawProduceUnsupported = errors.New("warpstream: raw produce requests are not supported; use Produce or ProduceSync")
+
+// Request is kgo.Client.Request, except that produce requests are rejected:
+// they would bypass the client's per-agent cancel coordination.
+func (c *WarpstreamClient) Request(ctx context.Context, req kmsg.Request) (kmsg.Response, error) {
+	if req.Key() == kmsg.Produce.Int16() {
+		return nil, errRawProduceUnsupported
+	}
+	return c.kc.Request(ctx, req)
+}
+
+// RequestSharded is kgo.Client.RequestSharded, except that produce requests
+// are rejected, as in Request.
+func (c *WarpstreamClient) RequestSharded(ctx context.Context, req kmsg.Request) []kgo.ResponseShard {
+	if req.Key() == kmsg.Produce.Int16() {
+		return []kgo.ResponseShard{{Meta: kgo.BrokerMetadata{NodeID: -1}, Req: req, Err: errRawProduceUnsupported}}
+	}
+	return c.kc.RequestSharded(ctx, req)
 }
 
 // ProduceSync produces records and blocks until each has been
@@ -427,16 +446,6 @@ func (c *WarpstreamClient) Close() {
 		c.directProducer.close()
 		c.kc.Close()
 	})
-}
-
-// Request issues req to the cluster, as kgo.Client.Request does.
-func (c *WarpstreamClient) Request(ctx context.Context, req kmsg.Request) (kmsg.Response, error) {
-	return c.kc.Request(ctx, req)
-}
-
-// RequestSharded issues req to the cluster, as kgo.Client.RequestSharded does.
-func (c *WarpstreamClient) RequestSharded(ctx context.Context, req kmsg.Request) []kgo.ResponseShard {
-	return c.kc.RequestSharded(ctx, req)
 }
 
 // Ping checks that a broker is reachable, as kgo.Client.Ping does.
@@ -810,7 +819,7 @@ func recordErrFromResult(res ProduceResult, topic string, partition int32) error
 // newKgoClient constructs the kgo.Client used by the WarpstreamClient for
 // connection management and metadata. It wires the kprom transport-metrics
 // hook (registered on reg) alongside any caller hooks from cfg.
-func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer, extraHooks ...kgo.Hook) (*kgo.Client, error) {
+func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer, conns *connTracker, extraHooks ...kgo.Hook) (*kgo.Client, error) {
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Address...),
 		kgo.ClientID(cfg.ClientID),
@@ -846,9 +855,9 @@ func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer, extr
 		// can't decode.
 		kgo.MaxVersions(produceMaxVersions()),
 	}
-	// Dial through produceConnDialer so agent gates know their produce
-	// connection. franz-go rejects Dialer with DialTLSConfig, so TLS is
-	// layered here exactly as franz-go's default dialer does it.
+	// Dial through conns so agent resets can retire produce connections.
+	// franz-go rejects Dialer with DialTLSConfig, so TLS is layered here
+	// exactly as franz-go's default dialer does it.
 	dial := cfg.Dialer
 	if dial == nil {
 		netDialer := &net.Dialer{Timeout: cfg.DialTimeout}
@@ -869,13 +878,13 @@ func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer, extr
 	} else if cfg.TLSEnabled {
 		return nil, errors.New("cannot set both Dialer and DialTLSConfig")
 	}
-	opts = append(opts, kgo.Dialer(produceConnDialer(dial)))
+	opts = append(opts, kgo.Dialer(conns.dialer(dial)))
 	opts = append(opts, cfg.SASLOptions...)
 
 	// kprom tracks the transport-level metrics. The filtering registerer drops
 	// the producer-state metrics this client tracks itself. Caller hooks are appended on top.
 	kpromMetrics := newKpromMetrics(newFilteringRegisterer(reg, kpromProducerStateMetricNames...))
-	hooks := append(append([]kgo.Hook{kpromMetrics}, extraHooks...), cfg.Hooks...)
+	hooks := append(append([]kgo.Hook{kpromMetrics, conns}, extraHooks...), cfg.Hooks...)
 	opts = append(opts, kgo.WithHooks(hooks...))
 
 	return kgo.NewClient(opts...)

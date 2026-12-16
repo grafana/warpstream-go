@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +20,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/twmb/franz-go/pkg/sasl"
 
 	"github.com/grafana/warpstream-go/pkg/internal/testkafka"
 )
@@ -65,7 +66,7 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 				return [16]byte{}, false
 			}
 			m := newMetrics(reg)
-			producer := NewKafkaDirectProducer(client, topicIDFn, 9, KafkaDirectProducerConfig{
+			producer := newKafkaDirectProducer(client, nil, topicIDFn, 9, KafkaDirectProducerConfig{
 				ProduceRequestTimeout:         time.Second,
 				ProduceRequestTimeoutOverhead: time.Second,
 			}, m)
@@ -150,7 +151,7 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 				}
 				return [16]byte{}, false
 			}
-			producer := NewKafkaDirectProducer(client, topicIDFn, 9, KafkaDirectProducerConfig{
+			producer := newKafkaDirectProducer(client, nil, topicIDFn, 9, KafkaDirectProducerConfig{
 				ProduceRequestTimeout:         time.Second,
 				ProduceRequestTimeoutOverhead: time.Second,
 			}, newMetrics(prometheus.NewPedanticRegistry()))
@@ -248,7 +249,7 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 				}
 				return [16]byte{}, false
 			}
-			producer := NewKafkaDirectProducer(client, topicIDFn, 9, KafkaDirectProducerConfig{
+			producer := newKafkaDirectProducer(client, nil, topicIDFn, 9, KafkaDirectProducerConfig{
 				ProduceRequestTimeout:         produceTimeout,
 				ProduceRequestTimeoutOverhead: produceTimeoutOverhead,
 			}, newMetrics(reg))
@@ -337,7 +338,7 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 						return [16]byte{}, false
 					}
 					m := newMetrics(reg)
-					producer := NewKafkaDirectProducer(client, topicIDFn, 9, KafkaDirectProducerConfig{
+					producer := newKafkaDirectProducer(client, nil, topicIDFn, 9, KafkaDirectProducerConfig{
 						ProduceRequestTimeout:         time.Second,
 						ProduceRequestTimeoutOverhead: time.Second,
 					}, m)
@@ -386,7 +387,7 @@ func TestKafkaDirectProducer_Produce(t *testing.T) {
 				}
 				return [16]byte{}, false
 			}
-			producer := NewKafkaDirectProducer(client, topicIDFn, 9, KafkaDirectProducerConfig{
+			producer := newKafkaDirectProducer(client, nil, topicIDFn, 9, KafkaDirectProducerConfig{
 				ProduceRequestTimeout:         time.Second,
 				ProduceRequestTimeoutOverhead: time.Second,
 			}, newMetrics(reg))
@@ -435,18 +436,17 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 			return nil, nil, false
 		})
 
-		disconnects := &gateDisconnectHook{}
-		client, err := kgo.NewClient(kgo.SeedBrokers(clusterAddr), kgo.Dialer(produceConnDialer(vnet.DialContext)), kgo.WithHooks(disconnects))
+		conns := &connTracker{}
+		client, err := kgo.NewClient(kgo.SeedBrokers(clusterAddr), kgo.Dialer(conns.dialer(vnet.DialContext)), kgo.WithHooks(conns))
 		require.NoError(t, err)
 		t.Cleanup(client.Close)
 		metaResp, err := client.Request(t.Context(), kmsg.NewPtrMetadataRequest())
 		require.NoError(t, err)
 		topicID := metaResp.(*kmsg.MetadataResponse).Topics[0].TopicID
-		producer := NewKafkaDirectProducer(client, func(string) ([16]byte, bool) { return topicID, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
+		producer := newKafkaDirectProducer(client, conns, func(string) ([16]byte, bool) { return topicID, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
 			ProduceRequestTimeout:         time.Minute,
 			ProduceRequestTimeoutOverhead: time.Second,
 		}, newMetrics(prometheus.NewPedanticRegistry()))
-		disconnects.producer.Store(producer)
 		return producer, release, &seen
 	}
 
@@ -542,36 +542,6 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 		})
 	})
 
-	t.Run("reset with no known produce connection waits for a disconnect", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			// A gate that never saw its produce connection dialed, e.g. one
-			// recreated after retainAgents while the old connection lives on.
-			g := &agentGate{}
-			_, ticket, err := g.enter(t.Context())
-			require.NoError(t, err)
-			g.abandon(ticket, 0)
-			g.finish(ticket)
-
-			admitted := make(chan struct{})
-			go func() {
-				_, _, err := g.enter(t.Context())
-				assert.NoError(t, err)
-				close(admitted)
-			}()
-			synctest.Wait()
-			select {
-			case <-admitted:
-				t.Fatal("admitted before any connection to the agent was torn down")
-			default:
-			}
-
-			other, peer := net.Pipe()
-			defer func() { _ = other.Close(); _ = peer.Close() }()
-			g.disconnected(other)
-			<-admitted
-		})
-	})
-
 	t.Run("stale drain timer callback after finish does not cancel live epoch", func(t *testing.T) {
 		g := &agentGate{}
 		epoch, t1, err := g.enter(t.Context())
@@ -654,7 +624,6 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 			}
 
 			g.finish(t1)
-			g.disconnected(nil) // franz-go tears down the reset connection.
 			nextEpoch := <-entered
 			assert.NotSame(t, epoch, nextEpoch)
 			require.NoError(t, nextEpoch.Err())
@@ -680,7 +649,7 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 	})
 
 	t.Run("produce after close is rejected without starting a worker", func(t *testing.T) {
-		producer := NewKafkaDirectProducer(nil, func(string) ([16]byte, bool) { return [16]byte{}, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
+		producer := newKafkaDirectProducer(nil, nil, func(string) ([16]byte, bool) { return [16]byte{}, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
 			ProduceRequestTimeout:         time.Second,
 			ProduceRequestTimeoutOverhead: time.Second,
 		}, newMetrics(prometheus.NewPedanticRegistry()))
@@ -693,7 +662,7 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 	})
 
 	t.Run("retainAgents sweeps gates recreated for departed agents", func(t *testing.T) {
-		producer := NewKafkaDirectProducer(nil, func(string) ([16]byte, bool) { return [16]byte{}, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
+		producer := newKafkaDirectProducer(nil, nil, func(string) ([16]byte, bool) { return [16]byte{}, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
 			ProduceRequestTimeout:         time.Second,
 			ProduceRequestTimeoutOverhead: time.Second,
 		}, newMetrics(prometheus.NewPedanticRegistry()))
@@ -716,11 +685,12 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 
 	// newResetClient returns a producer whose client pauses OnBrokerRead for a
 	// failed produce read until releaseRead, and OnBrokerWrite for a Metadata
-	// request while holdMetadataWrite is set, until releaseWrite.
+	// request while holdMetadataWrite is set, until releaseWrite. With
+	// saslLifetime, the cluster requires SASL PLAIN and expires sessions after it.
 	type resetClient struct {
 		producer          *KafkaDirectProducer
 		client            *kgo.Client
-		disconnects       *gateDisconnectHook
+		topicID           [16]byte
 		inReadHook        chan struct{}
 		releaseRead       func()
 		releaseBroker     func()
@@ -728,9 +698,19 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 		inWriteHook       chan struct{}
 		releaseWrite      func()
 	}
-	newResetClient := func(t *testing.T, holdFirstProduce bool) *resetClient {
+	newResetClient := func(t *testing.T, holdFirstProduce bool, saslLifetime time.Duration) *resetClient {
 		var vnet kfake.VirtualNetwork
-		cluster, clusterAddr := testkafka.CreateCluster(t, 1, topicName, testkafka.WithVirtualNetwork(&vnet))
+		clusterOpts := []testkafka.Opt{testkafka.WithVirtualNetwork(&vnet)}
+		var clientOpts []kgo.Opt
+		if saslLifetime > 0 {
+			clusterOpts = append(clusterOpts, testkafka.WithKfakeOpts(
+				kfake.EnableSASL(),
+				kfake.Superuser("PLAIN", "user", "pass"),
+				kfake.BrokerConfigs(map[string]string{"connections.max.reauth.ms": strconv.FormatInt(saslLifetime.Milliseconds(), 10)}),
+			))
+			clientOpts = append(clientOpts, kgo.SASL(plainAuth{user: "user", pass: "pass"}))
+		}
+		cluster, clusterAddr := testkafka.CreateCluster(t, 1, topicName, clusterOpts...)
 		rc := &resetClient{inReadHook: make(chan struct{}), inWriteHook: make(chan struct{})}
 
 		releaseBrokerCh := make(chan struct{})
@@ -764,52 +744,34 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 			}
 		})
 
-		rc.disconnects = &gateDisconnectHook{}
-		client, err := kgo.NewClient(
+		conns := &connTracker{}
+		client, err := kgo.NewClient(append([]kgo.Opt{
 			kgo.SeedBrokers(clusterAddr),
-			kgo.Dialer(produceConnDialer(vnet.DialContext)),
-			kgo.WithHooks(readHook, writeHook, rc.disconnects),
-		)
+			kgo.Dialer(conns.dialer(vnet.DialContext)),
+			kgo.WithHooks(readHook, writeHook, conns),
+		}, clientOpts...)...)
 		require.NoError(t, err)
 		t.Cleanup(client.Close)
 		rc.client = client
 
 		metaResp, err := client.Request(t.Context(), kmsg.NewPtrMetadataRequest())
 		require.NoError(t, err)
-		topicID := metaResp.(*kmsg.MetadataResponse).Topics[0].TopicID
-		rc.producer = NewKafkaDirectProducer(client, func(string) ([16]byte, bool) { return topicID, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
+		rc.topicID = metaResp.(*kmsg.MetadataResponse).Topics[0].TopicID
+		rc.producer = newKafkaDirectProducer(client, conns, func(string) ([16]byte, bool) { return rc.topicID, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
 			ProduceRequestTimeout:         time.Minute,
 			ProduceRequestTimeoutOverhead: time.Second,
 		}, newMetrics(prometheus.NewPedanticRegistry()))
-		rc.disconnects.producer.Store(rc.producer)
 		t.Cleanup(rc.producer.close)
 		return rc
 	}
-	produceConnOf := func(p *KafkaDirectProducer) *retirableConn {
-		g := p.gate(0)
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		return g.produceConn
-	}
 
-	for _, tc := range []struct {
-		suffix          string
-		otherDisconnect bool
-		pastCap         bool
-	}{
-		{},
-		{suffix: " despite another connection to the agent disconnecting", otherDisconnect: true},
-		{suffix: " even after the disconnect cap", pastCap: true},
-	} {
-		t.Run("post-reset request never rides the dying connection"+tc.suffix, func(t *testing.T) {
+	for _, wait := range []time.Duration{0, time.Second} {
+		t.Run(fmt.Sprintf("post-reset request never rides the dying connection, %s after reset", wait), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				rc := newResetClient(t, true)
+				rc := newResetClient(t, true, 0)
 
 				heldCtx, cancelHeld := context.WithCancel(t.Context())
 				held := produce(rc.producer, heldCtx, "held")
-				oldConn := produceConnOf(rc.producer)
-				require.NotNil(t, oldConn)
-
 				cancelHeld()
 				synctest.Wait()
 				require.ErrorIs(t, (<-held).error(), context.Canceled)
@@ -818,22 +780,12 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 				time.Sleep(abandonedDrainGrace)
 				synctest.Wait()
 				<-rc.inReadHook
-
-				if tc.otherDisconnect {
-					// A non-produce connection to the same agent (e.g. metadata) closes.
-					other, peer := net.Pipe()
-					t.Cleanup(func() { _ = other.Close(); _ = peer.Close() })
-					rc.disconnects.OnBrokerDisconnect(kgo.BrokerMetadata{NodeID: 0}, other)
-				}
-				if tc.pastCap {
-					time.Sleep(resetDisconnectWait)
-					synctest.Wait()
-				}
+				time.Sleep(wait)
+				synctest.Wait()
 
 				// The old connection's reader is still paused, so anything queued
 				// on it could not complete: success means a new connection.
 				require.NoError(t, (<-produce(rc.producer, t.Context(), "after")).error())
-				require.NotSame(t, oldConn, produceConnOf(rc.producer))
 
 				rc.releaseRead()
 				rc.releaseBroker()
@@ -841,33 +793,88 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 		})
 	}
 
-	t.Run("reset of an attempt canceled before its write keeps the agent usable", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			rc := newResetClient(t, false)
+	for _, tc := range []struct {
+		name string
+		// warm opens the agent's produce connection before the reset.
+		warm         func(t *testing.T, rc *resetClient)
+		saslLifetime time.Duration
+		// beforeNext runs after the worker drops the canceled attempt.
+		beforeNext func()
+	}{
+		{name: "warmed by the producer", warm: func(t *testing.T, rc *resetClient) {
 			require.NoError(t, (<-produce(rc.producer, t.Context(), "warm")).error())
+		}},
+		{name: "warmed by a raw produce request", warm: func(t *testing.T, rc *resetClient) {
+			req, _, err := buildMultiTopicProduceRequestFromEncoded(ProduceAPIVersion, func(string) ([16]byte, bool) { return rc.topicID, true },
+				partitionsForTest([]*kgo.Record{{Topic: topicName, Partition: 0, Value: []byte("raw"), Timestamp: time.Now()}}))
+			require.NoError(t, err)
+			_, err = rc.client.Broker(0).Request(t.Context(), req)
+			require.NoError(t, err)
+		}},
+		{name: "gate recreated after the agent left the pool", warm: func(t *testing.T, rc *resetClient) {
+			require.NoError(t, (<-produce(rc.producer, t.Context(), "warm")).error())
+			rc.producer.retainAgents(nil)
+		}},
+		{
+			name: "SASL re-authentication due on the next request",
+			warm: func(t *testing.T, rc *resetClient) {
+				require.NoError(t, (<-produce(rc.producer, t.Context(), "warm")).error())
+			},
+			// franz-go re-authenticates about 1s before the lifetime ends: here,
+			// after the canceled attempt is dropped but before the next request.
+			saslLifetime: 6 * time.Second,
+			beforeNext:   func() { time.Sleep(3 * time.Second) },
+		},
+	} {
+		t.Run("reset of an attempt canceled before its write keeps the agent usable, "+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rc := newResetClient(t, false, tc.saslLifetime)
+				tc.warm(t, rc)
 
-			// Occupy the broker's serial request worker so the next produce
-			// stays queued in franz-go, never written.
-			rc.holdMetadataWrite.Store(true)
-			go func() { _, _ = rc.client.Broker(0).Request(context.Background(), kmsg.NewPtrMetadataRequest()) }()
-			<-rc.inWriteHook
+				// Occupy the broker's serial request worker so the next produce
+				// stays queued in franz-go, never written.
+				rc.holdMetadataWrite.Store(true)
+				go func() { _, _ = rc.client.Broker(0).Request(context.Background(), kmsg.NewPtrMetadataRequest()) }()
+				<-rc.inWriteHook
 
-			queuedCtx, cancelQueued := context.WithCancel(t.Context())
-			queued := produce(rc.producer, queuedCtx, "queued")
-			cancelQueued()
-			synctest.Wait()
-			require.ErrorIs(t, (<-queued).error(), context.Canceled)
-			time.Sleep(abandonedDrainGrace)
-			synctest.Wait()
+				queuedCtx, cancelQueued := context.WithCancel(t.Context())
+				queued := produce(rc.producer, queuedCtx, "queued")
+				cancelQueued()
+				synctest.Wait()
+				require.ErrorIs(t, (<-queued).error(), context.Canceled)
+				time.Sleep(abandonedDrainGrace)
+				synctest.Wait()
 
-			// The only agent: a request waiting on this reset must still succeed
-			// once the worker resumes and drops the canceled, unwritten attempt.
-			waiting := produce(rc.producer, t.Context(), "waiting")
-			rc.releaseWrite()
-			require.NoError(t, (<-waiting).error())
+				// The only agent: the next request must succeed once the worker
+				// resumes and drops the canceled, unwritten attempt.
+				var next <-chan ProduceResult
+				if tc.beforeNext == nil {
+					next = produce(rc.producer, t.Context(), "waiting")
+				}
+				rc.releaseWrite()
+				if tc.beforeNext != nil {
+					synctest.Wait()
+					tc.beforeNext()
+					next = produce(rc.producer, t.Context(), "next")
+				}
+				require.NoError(t, (<-next).error())
+			})
 		})
-	})
+	}
 }
+
+// plainAuth is a minimal SASL PLAIN mechanism.
+type plainAuth struct{ user, pass string }
+
+func (plainAuth) Name() string { return "PLAIN" }
+
+func (a plainAuth) Authenticate(context.Context, string) (sasl.Session, []byte, error) {
+	return plainSession{}, []byte("\x00" + a.user + "\x00" + a.pass), nil
+}
+
+type plainSession struct{}
+
+func (plainSession) Challenge([]byte) (bool, []byte, error) { return true, nil, nil }
 
 type brokerReadHookFunc func(meta kgo.BrokerMetadata, key int16, bytesRead int, readWait, timeToRead time.Duration, err error)
 

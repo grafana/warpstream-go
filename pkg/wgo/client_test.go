@@ -1093,6 +1093,21 @@ func TestWarpstreamClient_TryProduceUsesDirectPath(t *testing.T) {
 	})
 }
 
+// TestWarpstreamClient_RejectsRawProduce checks that Request and RequestSharded
+// refuse produce requests while other raw requests still work.
+func TestWarpstreamClient_RejectsRawProduce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, _, _ := newTestWarpstreamClient(t, "test-topic", 1)
+		_, err := c.Request(t.Context(), kmsg.NewPtrProduceRequest())
+		require.ErrorIs(t, err, errRawProduceUnsupported)
+		shards := c.RequestSharded(t.Context(), kmsg.NewPtrProduceRequest())
+		require.Len(t, shards, 1)
+		require.ErrorIs(t, shards[0].Err, errRawProduceUnsupported)
+		_, err = c.Request(t.Context(), kmsg.NewPtrMetadataRequest())
+		require.NoError(t, err)
+	})
+}
+
 func TestWarpstreamClient_RoutingFailureLeavesTimestampUnstamped(t *testing.T) {
 	const topic = "test-topic"
 
