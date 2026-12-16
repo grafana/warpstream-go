@@ -201,7 +201,11 @@ func (c *WarpstreamClient) Produce(ctx context.Context, record *kgo.Record, prom
 
 	// Match franz-go's completion order: fields, unbuffered hook, then promise.
 	// Wrapping every completion also covers rejections.
+	// A nil promise is a no-op, as in franz-go.
 	userPromise := promise
+	if userPromise == nil {
+		userPromise = func(*kgo.Record, error) {}
+	}
 	promise = func(r *kgo.Record, err error) {
 		setProducedRecordFields(r)
 		c.produceHooks.fireUnbuffered(r, err)

@@ -1083,6 +1083,13 @@ func TestWarpstreamClient_TryProduceUsesDirectPath(t *testing.T) {
 		c.TryProduce(t.Context(), &kgo.Record{Topic: topic, Value: []byte("v")}, func(_ *kgo.Record, err error) { done <- err })
 		require.NoError(t, <-done)
 		require.Positive(t, direct.Load())
+
+		// A nil promise is a no-op, as in franz-go, on rejection and on completion.
+		c.TryProduce(t.Context(), &kgo.Record{Topic: topic, Value: make([]byte, 2<<20)}, nil)
+		c.TryProduce(t.Context(), &kgo.Record{Topic: topic, Value: []byte("nil")}, nil)
+		c.TryProduce(t.Context(), &kgo.Record{Topic: topic, Value: []byte("v")}, func(_ *kgo.Record, err error) { done <- err })
+		require.NoError(t, <-done)
+		synctest.Wait()
 	})
 }
 
