@@ -654,6 +654,7 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 			}
 
 			g.finish(t1)
+			g.disconnected(nil) // franz-go tears down the reset connection.
 			nextEpoch := <-entered
 			assert.NotSame(t, epoch, nextEpoch)
 			require.NoError(t, nextEpoch.Err())
@@ -713,12 +714,16 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 		require.False(t, ok)
 	})
 
-	for _, otherDisconnect := range []bool{false, true} {
-		name := "post-reset request waits for dying connection teardown before admission"
-		if otherDisconnect {
-			name += " despite another connection to the agent disconnecting"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		suffix          string
+		otherDisconnect bool
+		pastCap         bool
+	}{
+		{},
+		{suffix: " despite another connection to the agent disconnecting", otherDisconnect: true},
+		{suffix: " and fails retriably if the cap expires first", pastCap: true},
+	} {
+		t.Run("post-reset request waits for dying connection teardown before admission"+tc.suffix, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var vnet kfake.VirtualNetwork
 				cluster, clusterAddr := testkafka.CreateCluster(t, 1, topicName, testkafka.WithVirtualNetwork(&vnet))
@@ -779,7 +784,7 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 				synctest.Wait()
 				<-inReadHook
 
-				if otherDisconnect {
+				if tc.otherDisconnect {
 					// A non-produce connection to the same agent (e.g. metadata) closes.
 					other, peer := net.Pipe()
 					t.Cleanup(func() { _ = other.Close(); _ = peer.Close() })
@@ -790,6 +795,27 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 				after := produce(producer, t.Context(), "after")
 				synctest.Wait()
 				require.Empty(t, after, "admitted before the reset connection was torn down")
+
+				if tc.pastCap {
+					time.Sleep(resetDisconnectWait)
+					synctest.Wait()
+					gate := producer.gate(0)
+					gate.mu.Lock()
+					live, reopened := gate.live, gate.resetDone == nil
+					gate.mu.Unlock()
+					require.Zero(t, live, "fresh produce admitted onto the reset connection")
+					require.True(t, reopened, "gate stayed closed to later arrivals")
+					select {
+					case res := <-after:
+						require.ErrorIs(t, res.error(), errResetUnconfirmed)
+						require.True(t, getProduceResultErr(res.error()).retriable)
+					default:
+						t.Fatal("waiting produce neither failed nor admitted at the cap")
+					}
+					releaseReadHook()
+					releaseBroker()
+					return
+				}
 
 				releaseReadHook()
 				releaseBroker()

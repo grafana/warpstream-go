@@ -23,6 +23,11 @@ const (
 	resetDisconnectWait = 500 * time.Millisecond
 )
 
+// errResetUnconfirmed fails attempts that waited on a reset whose cap expired
+// before franz-go confirmed the old connection torn down. It is a retriable
+// wire error, so the Hedger moves them to another agent.
+var errResetUnconfirmed = &wireError{err: errors.New("warpstream agent connection reset not confirmed")}
+
 // DirectProducer produces pre-encoded partitions to a specific Warpstream agent
 // by its Kafka NodeID. Implementations must be safe for concurrent use. The wire
 // request is assembled at the lowest layer (KafkaDirectProducer) from the
@@ -258,14 +263,18 @@ type agentGate struct {
 	// produceConnDialer; produceDead is set once franz-go reports it torn down.
 	// resetConn holds a reset gate closed until franz-go reports that exact
 	// connection torn down, or resetAny until any connection to the agent is
-	// when this gate never saw its produce connection dialed (or reopenTimer
-	// expires), so attempts admitted after a reset never land on the dying
-	// connection.
+	// when this gate never saw its produce connection dialed, so attempts
+	// admitted after a reset never land on the dying connection. If
+	// reopenTimer expires first, the attempts that waited fail retriably and
+	// admission reopens.
 	produceConn net.Conn
 	produceDead bool
 	resetConn   net.Conn
 	resetAny    bool
 	reopenTimer *time.Timer
+	// expiredReset is the resetDone of the latest reset whose cap expired with
+	// the teardown unconfirmed; attempts that waited on it fail.
+	expiredReset chan struct{}
 }
 
 type gateTicket struct {
@@ -277,11 +286,16 @@ type gateTicket struct {
 func (g *agentGate) isBusy() bool { return g.busy.Load() }
 
 func (g *agentGate) enter(ctx context.Context) (context.Context, *gateTicket, error) {
+	var waited chan struct{}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
 		g.mu.Lock()
+		if waited != nil && waited == g.expiredReset {
+			g.mu.Unlock()
+			return nil, nil, errResetUnconfirmed
+		}
 		wait := g.resetDone
 		if wait == nil {
 			if g.epochCtx == nil {
@@ -298,6 +312,7 @@ func (g *agentGate) enter(ctx context.Context) (context.Context, *gateTicket, er
 		}
 		g.mu.Unlock()
 
+		waited = wait
 		select {
 		case <-wait:
 		case <-ctx.Done():
@@ -433,6 +448,9 @@ func (g *agentGate) resetLocked() {
 		g.reopenTimer = time.AfterFunc(resetDisconnectWait, func() {
 			g.mu.Lock()
 			if g.resetDone == done {
+				if g.resetConn != nil || g.resetAny {
+					g.expiredReset = done
+				}
 				g.resetConn, g.resetAny = nil, false
 				g.maybeReopenLocked()
 			}
