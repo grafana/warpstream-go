@@ -255,11 +255,16 @@ type agentGate struct {
 	drainGen      uint64
 	resetDone     chan struct{}
 	// produceConn is the agent's latest produce connection, recorded by
-	// produceConnDialer. resetConn holds a reset gate closed until franz-go
-	// reports that exact connection torn down (or reopenTimer expires), so
-	// attempts admitted after a reset never land on the dying connection.
+	// produceConnDialer; produceDead is set once franz-go reports it torn down.
+	// resetConn holds a reset gate closed until franz-go reports that exact
+	// connection torn down, or resetAny until any connection to the agent is
+	// when this gate never saw its produce connection dialed (or reopenTimer
+	// expires), so attempts admitted after a reset never land on the dying
+	// connection.
 	produceConn net.Conn
+	produceDead bool
 	resetConn   net.Conn
+	resetAny    bool
 	reopenTimer *time.Timer
 }
 
@@ -419,11 +424,16 @@ func (g *agentGate) resetLocked() {
 	}
 	if g.resetDone == nil && (g.live > 0 || len(g.abandoned) > 0) {
 		done := make(chan struct{})
-		g.resetDone, g.resetConn = done, g.produceConn
+		g.resetDone = done
+		if g.produceConn == nil {
+			g.resetAny = true
+		} else if !g.produceDead {
+			g.resetConn = g.produceConn
+		}
 		g.reopenTimer = time.AfterFunc(resetDisconnectWait, func() {
 			g.mu.Lock()
 			if g.resetDone == done {
-				g.resetConn = nil
+				g.resetConn, g.resetAny = nil, false
 				g.maybeReopenLocked()
 			}
 			g.mu.Unlock()
@@ -435,10 +445,10 @@ func (g *agentGate) resetLocked() {
 func (g *agentGate) disconnected(conn net.Conn) {
 	g.mu.Lock()
 	if conn == g.produceConn {
-		g.produceConn = nil
+		g.produceDead = true
 	}
-	if conn == g.resetConn {
-		g.resetConn = nil
+	if g.resetAny || (g.resetConn != nil && conn == g.resetConn) {
+		g.resetConn, g.resetAny = nil, false
 		g.maybeReopenLocked()
 	}
 	g.mu.Unlock()
@@ -453,7 +463,7 @@ func produceConnDialer(dial func(context.Context, string, string) (net.Conn, err
 		conn, err := dial(ctx, network, host)
 		if g, ok := ctx.Value(produceDialKey{}).(*agentGate); ok && err == nil {
 			g.mu.Lock()
-			g.produceConn = conn
+			g.produceConn, g.produceDead = conn, false
 			g.mu.Unlock()
 		}
 		return conn, err
@@ -463,7 +473,7 @@ func produceConnDialer(dial func(context.Context, string, string) (net.Conn, err
 // maybeReopenLocked reopens admission once the reset epoch has drained and its
 // connection is gone.
 func (g *agentGate) maybeReopenLocked() {
-	if g.resetDone == nil || g.live > 0 || len(g.abandoned) > 0 || g.resetConn != nil {
+	if g.resetDone == nil || g.live > 0 || len(g.abandoned) > 0 || g.resetConn != nil || g.resetAny {
 		return
 	}
 	g.reopenTimer.Stop()

@@ -542,6 +542,36 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 		})
 	})
 
+	t.Run("reset with no known produce connection waits for a disconnect", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// A gate that never saw its produce connection dialed, e.g. one
+			// recreated after retainAgents while the old connection lives on.
+			g := &agentGate{}
+			_, ticket, err := g.enter(t.Context())
+			require.NoError(t, err)
+			g.abandon(ticket, 0)
+			g.finish(ticket)
+
+			admitted := make(chan struct{})
+			go func() {
+				_, _, err := g.enter(t.Context())
+				assert.NoError(t, err)
+				close(admitted)
+			}()
+			synctest.Wait()
+			select {
+			case <-admitted:
+				t.Fatal("admitted before any connection to the agent was torn down")
+			default:
+			}
+
+			other, peer := net.Pipe()
+			defer func() { _ = other.Close(); _ = peer.Close() }()
+			g.disconnected(other)
+			<-admitted
+		})
+	})
+
 	t.Run("stale drain timer callback after finish does not cancel live epoch", func(t *testing.T) {
 		g := &agentGate{}
 		epoch, t1, err := g.enter(t.Context())

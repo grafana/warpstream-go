@@ -1070,6 +1070,22 @@ func TestWarpstreamClient_ProduceSync(t *testing.T) {
 	})
 }
 
+// TestWarpstreamClient_TryProduceUsesDirectPath checks that TryProduce goes
+// through the client's own produce path, not franz-go's producer.
+func TestWarpstreamClient_TryProduceUsesDirectPath(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const topic = "test-topic"
+		c, _, _, _ := newTestWarpstreamClient(t, topic, 1)
+		var direct atomic.Int32
+		c.SetTestProduceResponseHook(func(context.Context, int32, *kmsg.ProduceResponse, error) { direct.Add(1) })
+
+		done := make(chan error, 1)
+		c.TryProduce(t.Context(), &kgo.Record{Topic: topic, Value: []byte("v")}, func(_ *kgo.Record, err error) { done <- err })
+		require.NoError(t, <-done)
+		require.Positive(t, direct.Load())
+	})
+}
+
 func TestWarpstreamClient_RoutingFailureLeavesTimestampUnstamped(t *testing.T) {
 	const topic = "test-topic"
 

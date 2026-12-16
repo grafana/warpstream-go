@@ -239,6 +239,13 @@ func (c *WarpstreamClient) Produce(ctx context.Context, record *kgo.Record, prom
 	c.buffer.Add(ctx, routed)
 }
 
+// TryProduce is Produce: the client never holds franz-go's buffer and its own
+// buffer has no record or byte cap, so there is nothing to fail fast on with
+// kgo.ErrMaxBuffered.
+func (c *WarpstreamClient) TryProduce(ctx context.Context, record *kgo.Record, promise func(*kgo.Record, error)) {
+	c.Produce(ctx, record, promise)
+}
+
 // ProduceSync produces records and blocks until each has been
 // acknowledged or failed. Results are in input order; each record has its
 // own outcome. Cancelling ctx detaches the caller, not the in-flight produce.
