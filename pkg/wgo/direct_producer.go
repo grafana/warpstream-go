@@ -124,7 +124,7 @@ func (s *KafkaDirectProducer) ProduceSync(ctx context.Context, target Agent, par
 	// Keep the per-attempt deadline on the wire so a genuinely stuck head
 	// cannot hold the gate past ProduceRequestTimeout+Overhead; caller cancels
 	// detach instead and drain within the bounded grace before resetting.
-	attemptCtx, cancel := context.WithTimeout(epochCtx, s.cfg.ProduceRequestTimeout+s.cfg.ProduceRequestTimeoutOverhead)
+	attemptCtx, cancel := context.WithTimeout(context.WithValue(epochCtx, produceDialKey{}, gate), s.cfg.ProduceRequestTimeout+s.cfg.ProduceRequestTimeoutOverhead)
 
 	agentState := agentStateLabel(target.State)
 	s.metrics.produceDirectRequestsTotal.WithLabelValues(agentState).Inc()
@@ -254,11 +254,13 @@ type agentGate struct {
 	drainDeadline time.Time
 	drainGen      uint64
 	resetDone     chan struct{}
-	// awaitDisconnect holds a reset gate closed until franz-go reports the
-	// agent's connection torn down (or reopenTimer expires), so attempts
-	// admitted after a reset never land on the connection that is dying.
-	awaitDisconnect bool
-	reopenTimer     *time.Timer
+	// produceConn is the agent's latest produce connection, recorded by
+	// produceConnDialer. resetConn holds a reset gate closed until franz-go
+	// reports that exact connection torn down (or reopenTimer expires), so
+	// attempts admitted after a reset never land on the dying connection.
+	produceConn net.Conn
+	resetConn   net.Conn
+	reopenTimer *time.Timer
 }
 
 type gateTicket struct {
@@ -417,11 +419,11 @@ func (g *agentGate) resetLocked() {
 	}
 	if g.resetDone == nil && (g.live > 0 || len(g.abandoned) > 0) {
 		done := make(chan struct{})
-		g.resetDone, g.awaitDisconnect = done, true
+		g.resetDone, g.resetConn = done, g.produceConn
 		g.reopenTimer = time.AfterFunc(resetDisconnectWait, func() {
 			g.mu.Lock()
 			if g.resetDone == done {
-				g.awaitDisconnect = false
+				g.resetConn = nil
 				g.maybeReopenLocked()
 			}
 			g.mu.Unlock()
@@ -429,18 +431,39 @@ func (g *agentGate) resetLocked() {
 	}
 }
 
-// disconnected records that franz-go tore down a connection to this agent.
-func (g *agentGate) disconnected() {
+// disconnected records that franz-go tore down conn, a connection to this agent.
+func (g *agentGate) disconnected(conn net.Conn) {
 	g.mu.Lock()
-	g.awaitDisconnect = false
-	g.maybeReopenLocked()
+	if conn == g.produceConn {
+		g.produceConn = nil
+	}
+	if conn == g.resetConn {
+		g.resetConn = nil
+		g.maybeReopenLocked()
+	}
 	g.mu.Unlock()
+}
+
+type produceDialKey struct{}
+
+// produceConnDialer wraps dial so connections franz-go opens for a direct
+// produce attempt, whose ctx carries the agent's gate, are recorded on it.
+func produceConnDialer(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, host string) (net.Conn, error) {
+		conn, err := dial(ctx, network, host)
+		if g, ok := ctx.Value(produceDialKey{}).(*agentGate); ok && err == nil {
+			g.mu.Lock()
+			g.produceConn = conn
+			g.mu.Unlock()
+		}
+		return conn, err
+	}
 }
 
 // maybeReopenLocked reopens admission once the reset epoch has drained and its
 // connection is gone.
 func (g *agentGate) maybeReopenLocked() {
-	if g.resetDone == nil || g.live > 0 || len(g.abandoned) > 0 || g.awaitDisconnect {
+	if g.resetDone == nil || g.live > 0 || len(g.abandoned) > 0 || g.resetConn != nil {
 		return
 	}
 	g.reopenTimer.Stop()
@@ -456,10 +479,10 @@ type gateDisconnectHook struct {
 	producer atomic.Pointer[KafkaDirectProducer]
 }
 
-func (h *gateDisconnectHook) OnBrokerDisconnect(meta kgo.BrokerMetadata, _ net.Conn) {
+func (h *gateDisconnectHook) OnBrokerDisconnect(meta kgo.BrokerMetadata, conn net.Conn) {
 	if p := h.producer.Load(); p != nil {
 		if g, ok := p.gates.Load(meta.NodeID); ok {
-			g.(*agentGate).disconnected()
+			g.(*agentGate).disconnected(conn)
 		}
 	}
 }

@@ -2,8 +2,11 @@ package wgo
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"math"
+	"net"
 	"sync"
 	"time"
 
@@ -832,12 +835,30 @@ func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer, extr
 		// can't decode.
 		kgo.MaxVersions(produceMaxVersions()),
 	}
-	if cfg.Dialer != nil {
-		opts = append(opts, kgo.Dialer(cfg.Dialer))
+	// Dial through produceConnDialer so agent gates know their produce
+	// connection. franz-go rejects Dialer with DialTLSConfig, so TLS is
+	// layered here exactly as franz-go's default dialer does it.
+	dial := cfg.Dialer
+	if dial == nil {
+		netDialer := &net.Dialer{Timeout: cfg.DialTimeout}
+		dial = netDialer.DialContext
+		if cfg.TLSEnabled {
+			dial = func(ctx context.Context, network, host string) (net.Conn, error) {
+				c := cfg.TLSConfig.Clone()
+				if c.ServerName == "" {
+					server, _, err := net.SplitHostPort(host)
+					if err != nil {
+						return nil, fmt.Errorf("unable to split host:port for dialing: %w", err)
+					}
+					c.ServerName = server
+				}
+				return (&tls.Dialer{NetDialer: netDialer, Config: c}).DialContext(ctx, network, host)
+			}
+		}
+	} else if cfg.TLSEnabled {
+		return nil, errors.New("cannot set both Dialer and DialTLSConfig")
 	}
-	if cfg.TLSEnabled {
-		opts = append(opts, kgo.DialTLSConfig(cfg.TLSConfig))
-	}
+	opts = append(opts, kgo.Dialer(produceConnDialer(dial)))
 	opts = append(opts, cfg.SASLOptions...)
 
 	// kprom tracks the transport-level metrics. The filtering registerer drops
