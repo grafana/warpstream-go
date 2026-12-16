@@ -714,6 +714,84 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 		require.False(t, ok)
 	})
 
+	// newResetClient returns a producer whose client pauses OnBrokerRead for a
+	// failed produce read until releaseRead, and OnBrokerWrite for a Metadata
+	// request while holdMetadataWrite is set, until releaseWrite.
+	type resetClient struct {
+		producer          *KafkaDirectProducer
+		client            *kgo.Client
+		disconnects       *gateDisconnectHook
+		inReadHook        chan struct{}
+		releaseRead       func()
+		releaseBroker     func()
+		holdMetadataWrite atomic.Bool
+		inWriteHook       chan struct{}
+		releaseWrite      func()
+	}
+	newResetClient := func(t *testing.T, holdFirstProduce bool) *resetClient {
+		var vnet kfake.VirtualNetwork
+		cluster, clusterAddr := testkafka.CreateCluster(t, 1, topicName, testkafka.WithVirtualNetwork(&vnet))
+		rc := &resetClient{inReadHook: make(chan struct{}), inWriteHook: make(chan struct{})}
+
+		releaseBrokerCh := make(chan struct{})
+		rc.releaseBroker = sync.OnceFunc(func() { close(releaseBrokerCh) })
+		t.Cleanup(rc.releaseBroker)
+		var seen atomic.Int32
+		cluster.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			if seen.Add(1) == 1 && holdFirstProduce {
+				cluster.SleepControl(func() { <-releaseBrokerCh })
+			}
+			return nil, nil, false
+		})
+
+		releaseReadCh := make(chan struct{})
+		rc.releaseRead = sync.OnceFunc(func() { close(releaseReadCh) })
+		t.Cleanup(rc.releaseRead)
+		readHook := brokerReadHookFunc(func(_ kgo.BrokerMetadata, key int16, _ int, _, _ time.Duration, err error) {
+			if key == int16(kmsg.Produce) && err != nil {
+				close(rc.inReadHook)
+				<-releaseReadCh
+			}
+		})
+		releaseWriteCh := make(chan struct{})
+		rc.releaseWrite = sync.OnceFunc(func() { close(releaseWriteCh) })
+		t.Cleanup(rc.releaseWrite)
+		writeHook := brokerWriteHookFunc(func(meta kgo.BrokerMetadata, key int16) {
+			if meta.NodeID == 0 && key == int16(kmsg.Metadata) && rc.holdMetadataWrite.CompareAndSwap(true, false) {
+				close(rc.inWriteHook)
+				<-releaseWriteCh
+			}
+		})
+
+		rc.disconnects = &gateDisconnectHook{}
+		client, err := kgo.NewClient(
+			kgo.SeedBrokers(clusterAddr),
+			kgo.Dialer(produceConnDialer(vnet.DialContext)),
+			kgo.WithHooks(readHook, writeHook, rc.disconnects),
+		)
+		require.NoError(t, err)
+		t.Cleanup(client.Close)
+		rc.client = client
+
+		metaResp, err := client.Request(t.Context(), kmsg.NewPtrMetadataRequest())
+		require.NoError(t, err)
+		topicID := metaResp.(*kmsg.MetadataResponse).Topics[0].TopicID
+		rc.producer = NewKafkaDirectProducer(client, func(string) ([16]byte, bool) { return topicID, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
+			ProduceRequestTimeout:         time.Minute,
+			ProduceRequestTimeoutOverhead: time.Second,
+		}, newMetrics(prometheus.NewPedanticRegistry()))
+		rc.disconnects.producer.Store(rc.producer)
+		t.Cleanup(rc.producer.close)
+		return rc
+	}
+	produceConnOf := func(p *KafkaDirectProducer) *retirableConn {
+		g := p.gate(0)
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.produceConn
+	}
+
 	for _, tc := range []struct {
 		suffix          string
 		otherDisconnect bool
@@ -721,59 +799,16 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 	}{
 		{},
 		{suffix: " despite another connection to the agent disconnecting", otherDisconnect: true},
-		{suffix: " and fails retriably if the cap expires first", pastCap: true},
+		{suffix: " even after the disconnect cap", pastCap: true},
 	} {
-		t.Run("post-reset request waits for dying connection teardown before admission"+tc.suffix, func(t *testing.T) {
+		t.Run("post-reset request never rides the dying connection"+tc.suffix, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				var vnet kfake.VirtualNetwork
-				cluster, clusterAddr := testkafka.CreateCluster(t, 1, topicName, testkafka.WithVirtualNetwork(&vnet))
-
-				releaseBrokerCh := make(chan struct{})
-				releaseBroker := sync.OnceFunc(func() { close(releaseBrokerCh) })
-				t.Cleanup(releaseBroker)
-
-				var seen atomic.Int32
-				cluster.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
-					cluster.KeepControl()
-					if seen.Add(1) == 1 {
-						cluster.SleepControl(func() { <-releaseBrokerCh })
-					}
-					return nil, nil, false
-				})
-
-				inReadHook := make(chan struct{})
-				releaseReadHookCh := make(chan struct{})
-				releaseReadHook := sync.OnceFunc(func() { close(releaseReadHookCh) })
-				t.Cleanup(releaseReadHook)
-
-				readHook := brokerReadHookFunc(func(_ kgo.BrokerMetadata, key int16, _ int, _, _ time.Duration, err error) {
-					if key == int16(kmsg.Produce) && err != nil {
-						close(inReadHook)
-						<-releaseReadHookCh
-					}
-				})
-
-				disconnects := &gateDisconnectHook{}
-				client, err := kgo.NewClient(
-					kgo.SeedBrokers(clusterAddr),
-					kgo.Dialer(produceConnDialer(vnet.DialContext)),
-					kgo.WithHooks(readHook, disconnects),
-				)
-				require.NoError(t, err)
-				t.Cleanup(client.Close)
-
-				metaResp, err := client.Request(t.Context(), kmsg.NewPtrMetadataRequest())
-				require.NoError(t, err)
-				topicID := metaResp.(*kmsg.MetadataResponse).Topics[0].TopicID
-				producer := NewKafkaDirectProducer(client, func(string) ([16]byte, bool) { return topicID, true }, ProduceAPIVersion, KafkaDirectProducerConfig{
-					ProduceRequestTimeout:         time.Minute,
-					ProduceRequestTimeoutOverhead: time.Second,
-				}, newMetrics(prometheus.NewPedanticRegistry()))
-				disconnects.producer.Store(producer)
-				t.Cleanup(producer.close)
+				rc := newResetClient(t, true)
 
 				heldCtx, cancelHeld := context.WithCancel(t.Context())
-				held := produce(producer, heldCtx, "held")
+				held := produce(rc.producer, heldCtx, "held")
+				oldConn := produceConnOf(rc.producer)
+				require.NotNil(t, oldConn)
 
 				cancelHeld()
 				synctest.Wait()
@@ -782,54 +817,68 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 				// Trigger the drain-grace reset; OnBrokerRead pauses right before cxn.die().
 				time.Sleep(abandonedDrainGrace)
 				synctest.Wait()
-				<-inReadHook
+				<-rc.inReadHook
 
 				if tc.otherDisconnect {
 					// A non-produce connection to the same agent (e.g. metadata) closes.
 					other, peer := net.Pipe()
 					t.Cleanup(func() { _ = other.Close(); _ = peer.Close() })
-					disconnects.OnBrokerDisconnect(kgo.BrokerMetadata{NodeID: 0}, other)
+					rc.disconnects.OnBrokerDisconnect(kgo.BrokerMetadata{NodeID: 0}, other)
 				}
-
-				// Submit a fresh produce while the canceled response reader has not yet called cxn.die().
-				after := produce(producer, t.Context(), "after")
-				synctest.Wait()
-				require.Empty(t, after, "admitted before the reset connection was torn down")
-
 				if tc.pastCap {
 					time.Sleep(resetDisconnectWait)
 					synctest.Wait()
-					gate := producer.gate(0)
-					gate.mu.Lock()
-					live, reopened := gate.live, gate.resetDone == nil
-					gate.mu.Unlock()
-					require.Zero(t, live, "fresh produce admitted onto the reset connection")
-					require.True(t, reopened, "gate stayed closed to later arrivals")
-					select {
-					case res := <-after:
-						require.ErrorIs(t, res.error(), errResetUnconfirmed)
-						require.True(t, getProduceResultErr(res.error()).retriable)
-					default:
-						t.Fatal("waiting produce neither failed nor admitted at the cap")
-					}
-					releaseReadHook()
-					releaseBroker()
-					return
 				}
 
-				releaseReadHook()
-				releaseBroker()
+				// The old connection's reader is still paused, so anything queued
+				// on it could not complete: success means a new connection.
+				require.NoError(t, (<-produce(rc.producer, t.Context(), "after")).error())
+				require.NotSame(t, oldConn, produceConnOf(rc.producer))
 
-				require.NoError(t, (<-after).error())
+				rc.releaseRead()
+				rc.releaseBroker()
 			})
 		})
 	}
+
+	t.Run("reset of an attempt canceled before its write keeps the agent usable", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			rc := newResetClient(t, false)
+			require.NoError(t, (<-produce(rc.producer, t.Context(), "warm")).error())
+
+			// Occupy the broker's serial request worker so the next produce
+			// stays queued in franz-go, never written.
+			rc.holdMetadataWrite.Store(true)
+			go func() { _, _ = rc.client.Broker(0).Request(context.Background(), kmsg.NewPtrMetadataRequest()) }()
+			<-rc.inWriteHook
+
+			queuedCtx, cancelQueued := context.WithCancel(t.Context())
+			queued := produce(rc.producer, queuedCtx, "queued")
+			cancelQueued()
+			synctest.Wait()
+			require.ErrorIs(t, (<-queued).error(), context.Canceled)
+			time.Sleep(abandonedDrainGrace)
+			synctest.Wait()
+
+			// The only agent: a request waiting on this reset must still succeed
+			// once the worker resumes and drops the canceled, unwritten attempt.
+			waiting := produce(rc.producer, t.Context(), "waiting")
+			rc.releaseWrite()
+			require.NoError(t, (<-waiting).error())
+		})
+	})
 }
 
 type brokerReadHookFunc func(meta kgo.BrokerMetadata, key int16, bytesRead int, readWait, timeToRead time.Duration, err error)
 
 func (f brokerReadHookFunc) OnBrokerRead(meta kgo.BrokerMetadata, key int16, bytesRead int, readWait, timeToRead time.Duration, err error) {
 	f(meta, key, bytesRead, readWait, timeToRead, err)
+}
+
+type brokerWriteHookFunc func(meta kgo.BrokerMetadata, key int16)
+
+func (f brokerWriteHookFunc) OnBrokerWrite(meta kgo.BrokerMetadata, key int16, _ int, _, _ time.Duration, _ error) {
+	f(meta, key)
 }
 
 // partitionsForTest groups records by (topic, partition) and encodes each into

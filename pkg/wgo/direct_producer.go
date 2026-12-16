@@ -23,10 +23,14 @@ const (
 	resetDisconnectWait = 500 * time.Millisecond
 )
 
-// errResetUnconfirmed fails attempts that waited on a reset whose cap expired
-// before franz-go confirmed the old connection torn down. It is a retriable
-// wire error, so the Hedger moves them to another agent.
-var errResetUnconfirmed = &wireError{err: errors.New("warpstream agent connection reset not confirmed")}
+var (
+	// errResetUnconfirmed fails attempts that waited on a reset of an unknown
+	// produce connection whose cap expired before any disconnect. It is a
+	// retriable wire error, so the Hedger moves them to another agent.
+	errResetUnconfirmed = &wireError{err: errors.New("warpstream agent connection reset not confirmed")}
+
+	errProduceConnRetired = errors.New("warpstream produce connection retired by reset")
+)
 
 // DirectProducer produces pre-encoded partitions to a specific Warpstream agent
 // by its Kafka NodeID. Implementations must be safe for concurrent use. The wire
@@ -259,17 +263,14 @@ type agentGate struct {
 	drainDeadline time.Time
 	drainGen      uint64
 	resetDone     chan struct{}
-	// produceConn is the agent's latest produce connection, recorded by
-	// produceConnDialer; produceDead is set once franz-go reports it torn down.
-	// resetConn holds a reset gate closed until franz-go reports that exact
-	// connection torn down, or resetAny until any connection to the agent is
-	// when this gate never saw its produce connection dialed, so attempts
-	// admitted after a reset never land on the dying connection. If
+	// produceConn is the agent's live produce connection, recorded by
+	// produceConnDialer and cleared once franz-go reports it torn down.
+	// A reset retires produceConn, so no later request is written to it. When
+	// this gate never saw its produce connection dialed, resetAny instead holds
+	// the gate closed until any connection to the agent is torn down; if
 	// reopenTimer expires first, the attempts that waited fail retriably and
 	// admission reopens.
-	produceConn net.Conn
-	produceDead bool
-	resetConn   net.Conn
+	produceConn *retirableConn
 	resetAny    bool
 	reopenTimer *time.Timer
 	// expiredReset is the resetDone of the latest reset whose cap expired with
@@ -440,18 +441,16 @@ func (g *agentGate) resetLocked() {
 	if g.resetDone == nil && (g.live > 0 || len(g.abandoned) > 0) {
 		done := make(chan struct{})
 		g.resetDone = done
-		if g.produceConn == nil {
-			g.resetAny = true
-		} else if !g.produceDead {
-			g.resetConn = g.produceConn
+		if g.produceConn != nil {
+			g.produceConn.retired.Store(true)
+			return
 		}
+		g.resetAny = true
 		g.reopenTimer = time.AfterFunc(resetDisconnectWait, func() {
 			g.mu.Lock()
-			if g.resetDone == done {
-				if g.resetConn != nil || g.resetAny {
-					g.expiredReset = done
-				}
-				g.resetConn, g.resetAny = nil, false
+			if g.resetDone == done && g.resetAny {
+				g.expiredReset = done
+				g.resetAny = false
 				g.maybeReopenLocked()
 			}
 			g.mu.Unlock()
@@ -462,11 +461,11 @@ func (g *agentGate) resetLocked() {
 // disconnected records that franz-go tore down conn, a connection to this agent.
 func (g *agentGate) disconnected(conn net.Conn) {
 	g.mu.Lock()
-	if conn == g.produceConn {
-		g.produceDead = true
+	if g.produceConn != nil && conn == net.Conn(g.produceConn) {
+		g.produceConn = nil
 	}
-	if g.resetAny || (g.resetConn != nil && conn == g.resetConn) {
-		g.resetConn, g.resetAny = nil, false
+	if g.resetAny {
+		g.resetAny = false
 		g.maybeReopenLocked()
 	}
 	g.mu.Unlock()
@@ -479,22 +478,44 @@ type produceDialKey struct{}
 func produceConnDialer(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, host string) (net.Conn, error) {
 		conn, err := dial(ctx, network, host)
-		if g, ok := ctx.Value(produceDialKey{}).(*agentGate); ok && err == nil {
-			g.mu.Lock()
-			g.produceConn, g.produceDead = conn, false
-			g.mu.Unlock()
+		g, ok := ctx.Value(produceDialKey{}).(*agentGate)
+		if !ok || err != nil {
+			return conn, err
 		}
-		return conn, err
+		rc := &retirableConn{Conn: conn}
+		g.mu.Lock()
+		g.produceConn = rc
+		g.mu.Unlock()
+		return rc, nil
 	}
+}
+
+// retirableConn is a produce connection a reset can retire. Once retired,
+// every write fails before sending a byte, so franz-go kills the connection
+// and retries the request once on a new one; nothing admitted after a reset
+// rides a connection that may still be tearing down.
+type retirableConn struct {
+	net.Conn
+	retired atomic.Bool
+}
+
+func (c *retirableConn) Write(b []byte) (int, error) {
+	if c.retired.Load() {
+		return 0, errProduceConnRetired
+	}
+	return c.Conn.Write(b)
 }
 
 // maybeReopenLocked reopens admission once the reset epoch has drained and its
 // connection is gone.
 func (g *agentGate) maybeReopenLocked() {
-	if g.resetDone == nil || g.live > 0 || len(g.abandoned) > 0 || g.resetConn != nil || g.resetAny {
+	if g.resetDone == nil || g.live > 0 || len(g.abandoned) > 0 || g.resetAny {
 		return
 	}
-	g.reopenTimer.Stop()
+	if g.reopenTimer != nil {
+		g.reopenTimer.Stop()
+		g.reopenTimer = nil
+	}
 	close(g.resetDone)
 	g.resetDone = nil
 	g.busy.Store(false)
