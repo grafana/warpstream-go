@@ -42,6 +42,6 @@ the `kgo.HookProduceRecordBuffered`/`kgo.HookProduceRecordUnbuffered` interfaces
 
 ## Scope
 
-Produce spans only. Consume-side tracing is unchanged franz-go behaviour via the embedded
-`*kgo.Client`. There are no per-hedge-leg or per-wire-request spans — matching kotel, which
-emits one span per record regardless of how many wire attempts a produce takes underneath.
+Produce spans only: the client cannot consume. There are no per-hedge-leg or
+per-wire-request spans — matching kotel, which emits one span per record regardless of
+how many wire attempts a produce takes underneath.

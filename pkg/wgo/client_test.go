@@ -1922,7 +1922,7 @@ func benchmarkClientProduce(b *testing.B, valueLen int, steadyState bool) {
 		name   string
 		client produceClient
 	}{
-		{name: "kgo", client: wsc.Client},
+		{name: "kgo", client: wsc.kc},
 		{name: "warpstream", client: wsc},
 	}
 

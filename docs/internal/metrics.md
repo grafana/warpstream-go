@@ -12,7 +12,7 @@ To make that possible, the client's metrics fall into four groups.
 Connection and request-transport metrics (`connects_total`,
 `connect_errors_total`, `disconnects_total`, `write_bytes_total`,
 `write_errors_total`, `read_bytes_total`, `read_errors_total`, the request
-E2E/throttle histograms, …) come from kprom, attached as a hook on the embedded
+E2E/throttle histograms, …) come from kprom, attached as a hook on the internal
 franz-go client.
 
 The client's produce requests still travel over franz-go's broker connections,
