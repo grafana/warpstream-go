@@ -27,7 +27,7 @@ type Config struct {
 	SASLOptions []kgo.Opt
 
 	// Hooks are franz-go hooks the client observes: broker, consume, and lifecycle
-	// hooks fire on the embedded kgo.Client, while the produce-record hooks are driven
+	// hooks fire on the internal kgo.Client, while the produce-record hooks are driven
 	// on the client's own produce path (e.g. for metrics or tracing). See WithHooks for
 	// the two produce hooks that are not supported.
 	Hooks []kgo.Hook

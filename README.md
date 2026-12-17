@@ -7,7 +7,7 @@ A Kafka client tailored to [Warpstream](https://www.warpstream.com/)'s stateless
 
 ## What it is
 
-`WarpstreamClient` produces records to a Kafka-protocol-compatible cluster — specifically Warpstream — using a custom orchestration layer that sits on top of [franz-go](https://github.com/twmb/franz-go). It reuses franz-go for connection management, Metadata refresh, TLS/SASL, and wire encoding (`pkg/kmsg`), but bypasses franz-go's standard producer state machine. The public surface mirrors `kgo.Client`'s producer methods (`Produce`, `ProduceSync`, `Close`), and `WarpstreamClient` embeds `*kgo.Client` so non-producer methods (`Ping`, `MetadataRequest`, …) work transparently.
+`WarpstreamClient` produces records to a Kafka-protocol-compatible cluster — specifically Warpstream — using a custom orchestration layer that sits on top of [franz-go](https://github.com/twmb/franz-go). It reuses franz-go for connection management, Metadata refresh, TLS/SASL, and wire encoding (`pkg/kmsg`), but bypasses franz-go's standard producer state machine. The public surface mirrors `kgo.Client`'s producer methods (`Produce`, `ProduceSync`, `Close`) plus a few non-producer ones (`Request`, `RequestSharded`, `Ping`, `ForceMetadataRefresh`, `RequestCachedMetadata`, `OptValue`, `OptValues`, `Context`). The franz-go client itself is not exposed.
 
 ## Why we built it
 
@@ -133,8 +133,7 @@ The client is a drop-in for a franz-go producer traced with
 (or any hook implementing the produce-record hooks) via `WithHooks`. On each produce your
 tracer starts a producer span and injects the trace-context header into the record, so the
 record carries the trace to downstream consumers; the span ends when the produce is
-acknowledged or fails. Consume-side tracing works through the embedded client with no extra
-wiring. See [`docs/internal/tracing.md`](docs/internal/tracing.md) for the design.
+acknowledged or fails. See [`docs/internal/tracing.md`](docs/internal/tracing.md) for the design.
 
 ## Known differences from franz-go
 
