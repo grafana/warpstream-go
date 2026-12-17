@@ -14,15 +14,9 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-const (
-	// abandonedDrainGrace bounds how long an abandoned attempt may drain before
-	// resetting epochCtx.
-	abandonedDrainGrace = 3 * time.Second
-
-	// resetSettleCap bounds how long a reset keeps admissions closed for a
-	// retired SASL produce connection to settle.
-	resetSettleCap = 2 * time.Second
-)
+// abandonedDrainGrace bounds how long an abandoned attempt may drain before
+// resetting epochCtx.
+const abandonedDrainGrace = 3 * time.Second
 
 var errProduceConnRetired = errors.New("warpstream produce connection retired by reset")
 
@@ -191,8 +185,24 @@ func (s *KafkaDirectProducer) ProduceSync(ctx context.Context, target Agent, par
 }
 
 func (s *KafkaDirectProducer) gate(nodeID int32) *agentGate {
-	g, _ := s.gates.LoadOrStore(nodeID, &agentGate{parent: s.closeCtx, node: nodeID, conns: s.conns})
-	return g.(*agentGate)
+	if g, ok := s.gates.Load(nodeID); ok {
+		return g.(*agentGate)
+	}
+	// A gate recreated after retainAgents starts closed while a connection a
+	// previous gate retired is still settling.
+	g := &agentGate{parent: s.closeCtx, node: nodeID, conns: s.conns}
+	settling := s.conns.unsettled(nodeID) != nil
+	if settling {
+		g.resetDone = make(chan struct{})
+		g.busy.Store(true)
+	}
+	v, loaded := s.gates.LoadOrStore(nodeID, g)
+	if !loaded && settling {
+		g.mu.Lock()
+		g.maybeReopenLocked()
+		g.mu.Unlock()
+	}
+	return v.(*agentGate)
 }
 
 func (s *KafkaDirectProducer) abandonedInFlight(nodeID int32) bool {
@@ -264,7 +274,6 @@ type agentGate struct {
 	drainDeadline time.Time
 	drainGen      uint64
 	resetDone     chan struct{}
-	settleBy      time.Time
 	settling      bool
 }
 
@@ -424,7 +433,6 @@ func (g *agentGate) resetLocked() {
 	}
 	if g.resetDone == nil && (g.live > 0 || len(g.abandoned) > 0) {
 		g.resetDone = make(chan struct{})
-		g.settleBy = time.Now().Add(resetSettleCap)
 		// Retire before reopening: franz-go writes an agent's requests one at
 		// a time, so anything admitted after this is written after the reset
 		// epoch's attempts and lands on a new connection.
@@ -439,20 +447,21 @@ func (g *agentGate) maybeReopenLocked() {
 	}
 	// franz-go parks a request for SASL re-authentication, before writing it,
 	// while a response is unread; it fails parked requests if the connection
-	// then dies. So wait until a retired SASL produce connection has read
-	// every response, after which a cancel no longer kills it, or has closed.
-	if busy := g.conns.unsettled(g.node); busy != nil && time.Now().Before(g.settleBy) {
+	// then dies. So wait, with no time cap, until each retired SASL produce
+	// connection has read every response, after which a cancel no longer
+	// kills it, or has closed. That is bounded: no produce is written to a
+	// retired connection, and franz-go reads each response under a deadline
+	// and kills the connection when one passes. Waiting callers are bounded by
+	// their own contexts, and the Hedger prefers other agents meanwhile.
+	if busy := g.conns.unsettled(g.node); busy != nil {
 		g.settling = true
-		go func(cap <-chan time.Time) {
-			select {
-			case <-busy:
-			case <-cap:
-			}
+		go func() {
+			<-busy
 			g.mu.Lock()
 			g.settling = false
 			g.maybeReopenLocked()
 			g.mu.Unlock()
-		}(time.After(time.Until(g.settleBy)))
+		}()
 		return
 	}
 	close(g.resetDone)

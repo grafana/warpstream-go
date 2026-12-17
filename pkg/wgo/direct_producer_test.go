@@ -768,14 +768,19 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 	for _, tc := range []struct {
 		wait         time.Duration
 		saslLifetime time.Duration
+		// recreate replaces the agent's gate after the reset.
+		recreate bool
 	}{
 		{wait: 0},
 		{wait: time.Second},
 		// The session expires before the reset, so franz-go would park the next
 		// request for re-authentication behind the old connection's unread response.
 		{saslLifetime: 3 * time.Second},
+		// The old reader stays paused long after the reset.
+		{wait: 5 * time.Second, saslLifetime: 3 * time.Second},
+		{saslLifetime: 3 * time.Second, recreate: true},
 	} {
-		t.Run(fmt.Sprintf("post-reset request never rides the dying connection, %s after reset, SASL lifetime %s", tc.wait, tc.saslLifetime), func(t *testing.T) {
+		t.Run(fmt.Sprintf("post-reset request never rides the dying connection, %s after reset, SASL lifetime %s, recreate gate %t", tc.wait, tc.saslLifetime, tc.recreate), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				rc := newResetClient(t, true, tc.saslLifetime)
 
@@ -791,12 +796,17 @@ func TestKafkaDirectProducer_AbandonedAttempt(t *testing.T) {
 				<-rc.inReadHook
 				time.Sleep(tc.wait)
 				synctest.Wait()
+				if tc.recreate {
+					rc.producer.retainAgents(nil)
+				}
 
 				// The old connection's reader is still paused, so anything queued
 				// on it could not complete: success means a new connection.
 				after := produce(rc.producer, t.Context(), "after")
 				if tc.saslLifetime > 0 {
 					// Let the old connection die while the request waits.
+					time.Sleep(time.Second)
+					synctest.Wait()
 					rc.releaseRead()
 				}
 				require.NoError(t, (<-after).error())
