@@ -2,6 +2,7 @@ package wgo
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -17,6 +18,10 @@ const (
 	// abandonedDrainGrace bounds how long an abandoned attempt may drain before
 	// resetting epochCtx.
 	abandonedDrainGrace = 3 * time.Second
+
+	// resetSettleCap bounds how long a reset keeps admissions closed for a
+	// retired SASL produce connection to settle.
+	resetSettleCap = 2 * time.Second
 )
 
 var errProduceConnRetired = errors.New("warpstream produce connection retired by reset")
@@ -259,6 +264,8 @@ type agentGate struct {
 	drainDeadline time.Time
 	drainGen      uint64
 	resetDone     chan struct{}
+	settleBy      time.Time
+	settling      bool
 }
 
 type gateTicket struct {
@@ -417,6 +424,7 @@ func (g *agentGate) resetLocked() {
 	}
 	if g.resetDone == nil && (g.live > 0 || len(g.abandoned) > 0) {
 		g.resetDone = make(chan struct{})
+		g.settleBy = time.Now().Add(resetSettleCap)
 		// Retire before reopening: franz-go writes an agent's requests one at
 		// a time, so anything admitted after this is written after the reset
 		// epoch's attempts and lands on a new connection.
@@ -426,7 +434,25 @@ func (g *agentGate) resetLocked() {
 
 // maybeReopenLocked reopens admission once the reset epoch has drained.
 func (g *agentGate) maybeReopenLocked() {
-	if g.resetDone == nil || g.live > 0 || len(g.abandoned) > 0 {
+	if g.resetDone == nil || g.live > 0 || len(g.abandoned) > 0 || g.settling {
+		return
+	}
+	// franz-go parks a request for SASL re-authentication, before writing it,
+	// while a response is unread; it fails parked requests if the connection
+	// then dies. So wait until a retired SASL produce connection has read
+	// every response, after which a cancel no longer kills it, or has closed.
+	if busy := g.conns.unsettled(g.node); busy != nil && time.Now().Before(g.settleBy) {
+		g.settling = true
+		go func(cap <-chan time.Time) {
+			select {
+			case <-busy:
+			case <-cap:
+			}
+			g.mu.Lock()
+			g.settling = false
+			g.maybeReopenLocked()
+			g.mu.Unlock()
+		}(time.After(time.Until(g.settleBy)))
 		return
 	}
 	close(g.resetDone)
@@ -443,7 +469,8 @@ func (g *agentGate) maybeReopenLocked() {
 // kills the connection and retries the request once on a new one. Other
 // requests, such as SASL re-authentication, still use the old connection.
 type connTracker struct {
-	gens sync.Map // NodeID -> *atomic.Uint64
+	gens  sync.Map // NodeID -> *atomic.Uint64
+	conns sync.Map // *retirableConn -> struct{}, while open
 }
 
 func (t *connTracker) gen(node int32) *atomic.Uint64 {
@@ -457,39 +484,137 @@ func (t *connTracker) retire(node int32) {
 	}
 }
 
+// unsettled returns a channel that closes when a retired SASL produce
+// connection to node, with a response unread, reads it or closes; nil if none.
+func (t *connTracker) unsettled(node int32) <-chan struct{} {
+	if t == nil {
+		return nil
+	}
+	cur := t.gen(node).Load()
+	var busy <-chan struct{}
+	t.conns.Range(func(k, _ any) bool {
+		c := k.(*retirableConn)
+		c.mu.Lock()
+		if c.node == node && c.connGen != cur && c.produced && c.sasl && c.idle != nil {
+			busy = c.idle
+		}
+		c.mu.Unlock()
+		return busy == nil
+	})
+	return busy
+}
+
 func (t *connTracker) dialer(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, host string) (net.Conn, error) {
 		conn, err := dial(ctx, network, host)
 		if err != nil {
 			return conn, err
 		}
-		return &retirableConn{Conn: conn}, nil
+		return &retirableConn{Conn: conn, tracker: t}, nil
 	}
 }
 
 func (t *connTracker) OnBrokerConnect(meta kgo.BrokerMetadata, _ time.Duration, conn net.Conn, err error) {
 	if c, ok := conn.(*retirableConn); ok && err == nil {
 		gen := t.gen(meta.NodeID)
-		c.connGen = gen.Load()
-		c.gen.Store(gen)
+		c.mu.Lock()
+		c.node, c.connGen = meta.NodeID, gen.Load()
+		c.gen = gen
+		c.mu.Unlock()
+		t.conns.Store(c, struct{}{})
 	}
 }
 
-// retirableConn is a connection a reset can retire for produce requests.
+// retirableConn is a connection a reset can retire for produce requests. It
+// counts the responses still unread for the requests written to it.
 type retirableConn struct {
 	net.Conn
-	gen     atomic.Pointer[atomic.Uint64]
-	connGen uint64
+	tracker *connTracker
+
+	mu       sync.Mutex
+	gen      *atomic.Uint64
+	node     int32
+	connGen  uint64
+	produced bool
+	sasl     bool
+	unread   int
+	idle     chan struct{} // closed when unread drops to zero or the conn closes
+
+	// Response framing, touched only by the connection's single reader.
+	hdr  [4]byte
+	hdrN int
+	body int
 }
 
 func (c *retirableConn) Write(b []byte) (int, error) {
 	// franz-go writes each request whole: a 4-byte size, then the API key.
-	if len(b) >= 6 && b[4] == 0 && b[5] == 0 {
-		if gen := c.gen.Load(); gen != nil && gen.Load() != c.connGen {
-			return 0, errProduceConnRetired
+	c.mu.Lock()
+	if len(b) >= 6 {
+		switch key := int16(binary.BigEndian.Uint16(b[4:])); key {
+		case int16(kmsg.Produce):
+			if c.gen != nil && c.gen.Load() != c.connGen {
+				c.mu.Unlock()
+				return 0, errProduceConnRetired
+			}
+			c.produced = true
+		case int16(kmsg.SASLHandshake), int16(kmsg.SASLAuthenticate):
+			c.sasl = true
 		}
 	}
+	if c.unread++; c.idle == nil {
+		c.idle = make(chan struct{})
+	}
+	c.mu.Unlock()
 	return c.Conn.Write(b)
+}
+
+func (c *retirableConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if read := c.frames(b[:n]); read > 0 {
+		c.mu.Lock()
+		if c.unread -= read; c.unread <= 0 {
+			c.unread = 0
+			c.settleLocked()
+		}
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+// frames consumes p and returns how many responses it completes.
+func (c *retirableConn) frames(p []byte) (read int) {
+	for len(p) > 0 {
+		if c.hdrN < len(c.hdr) {
+			k := copy(c.hdr[c.hdrN:], p)
+			c.hdrN, p = c.hdrN+k, p[k:]
+			if c.hdrN < len(c.hdr) {
+				return read
+			}
+			c.body = int(binary.BigEndian.Uint32(c.hdr[:]))
+		}
+		k := min(len(p), c.body)
+		c.body, p = c.body-k, p[k:]
+		if c.body == 0 {
+			c.hdrN = 0
+			read++
+		}
+	}
+	return read
+}
+
+func (c *retirableConn) Close() error {
+	c.tracker.conns.Delete(c)
+	c.mu.Lock()
+	c.settleLocked()
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (c *retirableConn) settleLocked() {
+	if c.idle != nil {
+		close(c.idle)
+		c.idle = nil
+	}
 }
 
 // request sends req to target; attemptCtx bounds only the wire round trip.
