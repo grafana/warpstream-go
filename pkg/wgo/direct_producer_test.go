@@ -3,7 +3,10 @@ package wgo
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -933,4 +936,62 @@ func partitionsForTest(records []*kgo.Record) []encodedTopicPartitionRecords {
 		out = append(out, newEncodedTopicPartitionRecords(g.topic, g.partition, g.records))
 	}
 	return out
+}
+
+// TestRetirableConn_FranzGoWritesEachRequestWhole pins the franz-go behaviour
+// retirableConn.Write relies on to spot produce requests: each request reaches
+// the connection in one Write call, a 4-byte size then the API key. If a
+// franz-go upgrade splits or coalesces requests, this fails.
+func TestRetirableConn_FranzGoWritesEachRequestWhole(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const topic = "test-topic"
+		vnet := &kfake.VirtualNetwork{}
+		_, addr := testkafka.CreateCluster(t, 1, topic, testkafka.WithVirtualNetwork(vnet))
+
+		var mu sync.Mutex
+		var writes [][]byte
+		dial := func(ctx context.Context, network, host string) (net.Conn, error) {
+			conn, err := vnet.DialContext(ctx, network, host)
+			if err != nil {
+				return nil, err
+			}
+			return &writeRecordingConn{Conn: conn, record: func(b []byte) {
+				mu.Lock()
+				writes = append(writes, bytes.Clone(b))
+				mu.Unlock()
+			}}, nil
+		}
+		c, err := NewWarpstreamClient(nil, prometheus.NewPedanticRegistry(), append(testWarpstreamOpts(addr, topic), WithDialer(dial))...)
+		require.NoError(t, err)
+		t.Cleanup(c.Close)
+
+		// Incompressible and larger than any write buffer, so a split would show.
+		value := make([]byte, 512<<10)
+		_, _ = rand.NewChaCha8([32]byte{}).Read(value)
+		results := c.ProduceSync(t.Context(), []*kgo.Record{{Topic: topic, Partition: 0, Value: value, Timestamp: time.Now()}})
+		require.Len(t, results, 1)
+		require.NoError(t, results[0].Err)
+
+		mu.Lock()
+		defer mu.Unlock()
+		var produces int
+		for _, b := range writes {
+			require.GreaterOrEqual(t, len(b), 6, "a write is shorter than a request header")
+			require.Equal(t, len(b)-4, int(binary.BigEndian.Uint32(b)), "a write is not exactly one request")
+			if int16(binary.BigEndian.Uint16(b[4:])) == kmsg.Produce.Int16() {
+				produces++
+			}
+		}
+		require.Positive(t, produces, "no produce request was written")
+	})
+}
+
+type writeRecordingConn struct {
+	net.Conn
+	record func([]byte)
+}
+
+func (c *writeRecordingConn) Write(b []byte) (int, error) {
+	c.record(b)
+	return c.Conn.Write(b)
 }
