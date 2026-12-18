@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -273,9 +274,47 @@ func (a *AgentBuffer[W]) startFlushLocked(reason flushReason) {
 		defer a.metrics.flushesInFlightCount.Add(-1)
 		a.metrics.flushesInFlight.Observe(float64(inFlight))
 		a.metrics.observeBufferFlush(a.kind, reason, estimatedBytes, records)
-		res := a.flush(a.flushCtx, a.nodeID, wire)
+		flushCtx, stopFlushCtx := a.flushContext(entries)
+		res := a.flush(flushCtx, a.nodeID, wire)
+		stopFlushCtx()
 		for _, e := range entries {
 			e.done(res)
 		}
 	}()
+}
+
+// flushContext returns the context for a single flush. For hedge buffers it
+// cancels once every contributing caller's context has been canceled, so an
+// unneeded fallback leg doesn't pin an agent's connection gate after the
+// primary wins.
+func (a *AgentBuffer[W]) flushContext(entries []promised[W]) (context.Context, func()) {
+	if a.kind != bufferHedge {
+		return a.flushCtx, func() {}
+	}
+	var unique []context.Context
+	for i, e := range entries {
+		if e.ctx == nil || e.ctx.Done() == nil {
+			return a.flushCtx, func() {}
+		}
+		if i == 0 || e.ctx != entries[i-1].ctx {
+			unique = append(unique, e.ctx)
+		}
+	}
+	ctx, cancel := context.WithCancel(a.flushCtx)
+	var remaining atomic.Int32
+	remaining.Store(int32(len(unique)))
+	stops := make([]func() bool, len(unique))
+	for i, u := range unique {
+		stops[i] = context.AfterFunc(u, func() {
+			if remaining.Add(-1) == 0 {
+				cancel()
+			}
+		})
+	}
+	return ctx, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
 }

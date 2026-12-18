@@ -17,6 +17,7 @@ const virtualBasePort = 9092
 type options struct {
 	numBrokers int
 	vnet       *kfake.VirtualNetwork
+	extra      []kfake.Opt
 }
 
 type Opt func(*options)
@@ -32,6 +33,11 @@ func WithNumBrokers(n int) Opt {
 // are opened.
 func WithVirtualNetwork(vnet *kfake.VirtualNetwork) Opt {
 	return func(o *options) { o.vnet = vnet }
+}
+
+// WithKfakeOpts passes extra options, such as SASL settings, to kfake.
+func WithKfakeOpts(opts ...kfake.Opt) Opt {
+	return func(o *options) { o.extra = append(o.extra, opts...) }
 }
 
 // NewCluster creates a fake Kafka cluster and returns it plus the address of its
@@ -60,7 +66,7 @@ func NewCluster(numPartitions int32, topicName string, opts ...Opt) (*kfake.Clus
 		cfg = append(cfg, kfake.ListenFn(o.vnet.Listen), kfake.Ports(ports...))
 	}
 
-	cluster, err := kfake.NewCluster(cfg...)
+	cluster, err := kfake.NewCluster(append(cfg, o.extra...)...)
 	if err != nil {
 		return nil, "", err
 	}

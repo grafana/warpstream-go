@@ -140,6 +140,10 @@ type Hedger struct {
 	// straight to inner.ProduceSync (the DirectProducer chain), so hedge-origin
 	// flushes never recurse into this Hedger.
 	hedgeBuffer *ClusterBuffer[routedEncodedTopicPartitionRecords]
+
+	// busy reports whether an agent holds an abandoned attempt on its
+	// connection. Nil means never.
+	busy func(nodeID int32) bool
 }
 
 // NewHedger wraps inner with the orchestration described on Hedger.
@@ -581,10 +585,16 @@ func (h *Hedger) runHedgingAttempt(workCtx context.Context, acc *produceResultAc
 			next  int32
 			found bool
 		)
+		// Prefer an agent not holding an abandoned attempt.
 		for _, c := range candidates.fetch(tp) {
-			if !slices.Contains(tried[tp], c.NodeID) {
+			if slices.Contains(tried[tp], c.NodeID) {
+				continue
+			}
+			if !found {
+				next, found = c.NodeID, true
+			}
+			if !h.isBusy(c.NodeID) {
 				next = c.NodeID
-				found = true
 				break
 			}
 		}
@@ -644,6 +654,8 @@ func (h *Hedger) runHedgingAttempt(workCtx context.Context, acc *produceResultAc
 	return true, true, produceStopNone
 }
 
+func (h *Hedger) isBusy(nodeID int32) bool { return h.busy != nil && h.busy(nodeID) }
+
 // shouldHedge returns the hedge decision for primaryID, reading the cause from
 // the routing-time AgentState instead of re-querying Candidates.
 func (h *Hedger) shouldHedge(now time.Time, primaryID int32, partitions []routedEncodedTopicPartitionRecords) hedgeDecision {
@@ -681,6 +693,12 @@ func (h *Hedger) shouldHedge(now time.Time, primaryID int32, partitions []routed
 	if clusterStats.FaultyFraction > maxFractionFloor(h.health.MaxFaultyFraction, clusterStats.FaultyContributorsCount) {
 		h.metrics.hedgeAttemptsSuppressedTotal.WithLabelValues(hedgeSuppressedFaultyFraction).Inc()
 		return hedgeDecision{}
+	}
+
+	// An abandoned attempt is still draining on primaryID's connection:
+	// race a fallback now instead of waiting behind it on the socket.
+	if h.isBusy(primaryID) {
+		return hedgeDecision{eligible: true, cause: hedgeCauseLatency}
 	}
 
 	primarySlow := primary.Latency > clusterStats.SlowThreshold

@@ -88,7 +88,7 @@ func summarizeAddresses(agents int, counts map[brokerAddress]int) addressStats {
 // for hedging, partition splitting on retries — is keyed off a snapshot
 // produced by Refresh.
 //
-// We could in principle ask the embedded *kgo.Client for this on every
+// We could in principle ask the internal *kgo.Client for this on every
 // produce, but doing so has two problems. First, kgo's metadata view is
 // updated on its own schedule and can be stale in different ways than ours.
 // Second, the produce hot path needs read access without taking any lock

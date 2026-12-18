@@ -1070,6 +1070,44 @@ func TestWarpstreamClient_ProduceSync(t *testing.T) {
 	})
 }
 
+// TestWarpstreamClient_TryProduceUsesDirectPath checks that TryProduce goes
+// through the client's own produce path, not franz-go's producer.
+func TestWarpstreamClient_TryProduceUsesDirectPath(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const topic = "test-topic"
+		c, _, _, _ := newTestWarpstreamClient(t, topic, 1)
+		var direct atomic.Int32
+		c.SetTestProduceResponseHook(func(context.Context, int32, *kmsg.ProduceResponse, error) { direct.Add(1) })
+
+		done := make(chan error, 1)
+		c.TryProduce(t.Context(), &kgo.Record{Topic: topic, Value: []byte("v")}, func(_ *kgo.Record, err error) { done <- err })
+		require.NoError(t, <-done)
+		require.Positive(t, direct.Load())
+
+		// A nil promise is a no-op, as in franz-go, on rejection and on completion.
+		c.TryProduce(t.Context(), &kgo.Record{Topic: topic, Value: make([]byte, 2<<20)}, nil)
+		c.TryProduce(t.Context(), &kgo.Record{Topic: topic, Value: []byte("nil")}, nil)
+		c.TryProduce(t.Context(), &kgo.Record{Topic: topic, Value: []byte("v")}, func(_ *kgo.Record, err error) { done <- err })
+		require.NoError(t, <-done)
+		synctest.Wait()
+	})
+}
+
+// TestWarpstreamClient_RejectsRawProduce checks that Request and RequestSharded
+// refuse produce requests while other raw requests still work.
+func TestWarpstreamClient_RejectsRawProduce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, _, _ := newTestWarpstreamClient(t, "test-topic", 1)
+		_, err := c.Request(t.Context(), kmsg.NewPtrProduceRequest())
+		require.ErrorIs(t, err, errRawProduceUnsupported)
+		shards := c.RequestSharded(t.Context(), kmsg.NewPtrProduceRequest())
+		require.Len(t, shards, 1)
+		require.ErrorIs(t, shards[0].Err, errRawProduceUnsupported)
+		_, err = c.Request(t.Context(), kmsg.NewPtrMetadataRequest())
+		require.NoError(t, err)
+	})
+}
+
 func TestWarpstreamClient_RoutingFailureLeavesTimestampUnstamped(t *testing.T) {
 	const topic = "test-topic"
 
@@ -1922,7 +1960,7 @@ func benchmarkClientProduce(b *testing.B, valueLen int, steadyState bool) {
 		name   string
 		client produceClient
 	}{
-		{name: "kgo", client: wsc.Client},
+		{name: "kgo", client: wsc.kc},
 		{name: "warpstream", client: wsc},
 	}
 

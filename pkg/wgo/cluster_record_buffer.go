@@ -134,6 +134,9 @@ func (c *ClusterBuffer[W]) multiAddNoOverflowSplit(ctx context.Context, items []
 //   - an accounting hook that decrements the buffered counters on actual flush
 //     completion regardless of whether ctx already fired.
 func (c *ClusterBuffer[W]) wrap(ctx context.Context, p promised[W]) promised[W] {
+	if c.kind == bufferHedge {
+		p.ctx = ctx
+	}
 	payloadBytes := p.item.payloadBytes()
 	recCount := int64(p.item.recordCount())
 	c.bufferedBytes.Add(payloadBytes)

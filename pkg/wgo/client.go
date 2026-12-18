@@ -2,8 +2,11 @@ package wgo
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"math"
+	"net"
 	"sync"
 	"time"
 
@@ -61,17 +64,19 @@ const apiVersionsMaxVersion int16 = 4
 //   - A *Hedger* decides per-flush whether to actually send a hedge based
 //     on rolling per-agent latency and error stats. Hedging is opt-in per
 //     batch, not unconditional, so a healthy cluster pays no extra cost.
-//   - The embedded *kgo.Client is reused for connection management,
+//   - An internal *kgo.Client is reused for connection management,
 //     Metadata, and SASL/TLS. We deliberately do not use franz-go's
 //     producer state machine — its routing model would force per-partition
 //     leader pinning that defeats the whole point.
 //
-// Embedding *kgo.Client also means callers can use any non-producer method
-// (Ping, MetadataRequest, etc.) on a WarpstreamClient transparently.
+// The franz-go client is not exposed: only the methods below are supported.
+// In particular there is no Broker or DiscoveredBrokers, because a raw request
+// sent through a broker handle shares the agent connection this client
+// produces on.
 //
 // Safe for concurrent use.
 type WarpstreamClient struct {
-	*kgo.Client
+	kc *kgo.Client
 
 	cfg     Config
 	logger  kgo.Logger
@@ -107,7 +112,7 @@ type WarpstreamClient struct {
 // is synchronous: if Metadata cannot be reached on startup we fail fast rather
 // than serving traffic against an empty pool.
 //
-// logger is used both for the client's own logs and installed on the embedded
+// logger is used both for the client's own logs and installed on the internal
 // franz-go client, so the two share a single logger. A nil logger disables logging.
 func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...Opt) (*WarpstreamClient, error) {
 	if logger == nil {
@@ -119,7 +124,8 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 		return nil, fmt.Errorf("invalid warpstream client config: %w", err)
 	}
 
-	kgoClient, err := newKgoClient(cfg, logger, reg)
+	conns := &connTracker{}
+	kgoClient, err := newKgoClient(cfg, logger, reg, conns)
 	if err != nil {
 		return nil, fmt.Errorf("creating kgo client: %w", err)
 	}
@@ -136,7 +142,7 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 	innerTracker := NewAverageAgentStatsTracker()
 	tracker := NewCachedAgentStatsTracker(NewObservedAgentStatsTracker(innerTracker, m), cfg.ClusterStatsTTL)
 
-	directProducer := NewKafkaDirectProducer(kgoClient, pool.TopicID, ProduceAPIVersion, cfg.DirectProducer, m)
+	directProducer := newKafkaDirectProducer(kgoClient, conns, pool.TopicID, ProduceAPIVersion, cfg.DirectProducer, m)
 	// Tracker observes each per-attempt outcome directly. Cross-agent
 	// retry is handled by the Hedger as part of its per-call wave loop,
 	// so the agent stats here reflect per-attempt quality and the Hedger
@@ -149,7 +155,7 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 		logger:         logger,
 		metrics:        m,
 		produceHooks:   newProduceHooks(cfg.Hooks),
-		Client:         kgoClient,
+		kc:             kgoClient,
 		pool:           pool,
 		tracker:        tracker,
 		directProducer: directProducer,
@@ -167,6 +173,7 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 	lazy := NewLazyPartitionAssignmentStrategy(pool.Strategy)
 	c.demoter = NewDemoter(lazy, tracker, cfg.HealthCheck, cfg.Demoter, logger, reg)
 	c.hedger = NewHedger(trackingProducer, tracker, c.demoter, cfg.HealthCheck, cfg.Hedger, cfg.Linger, cfg.BatchMaxBytes, m, logger)
+	c.hedger.busy = directProducer.abandonedInFlight
 	c.buffer = NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, cfg.Linger, cfg.BatchMaxBytes, c.flushBatch, m, reg)
 	c.startBackgroundRefresh()
 	return c, nil
@@ -193,7 +200,11 @@ func (c *WarpstreamClient) Produce(ctx context.Context, record *kgo.Record, prom
 
 	// Match franz-go's completion order: fields, unbuffered hook, then promise.
 	// Wrapping every completion also covers rejections.
+	// A nil promise is a no-op, as in franz-go.
 	userPromise := promise
+	if userPromise == nil {
+		userPromise = func(*kgo.Record, error) {}
+	}
 	promise = func(r *kgo.Record, err error) {
 		setProducedRecordFields(r)
 		c.produceHooks.fireUnbuffered(r, err)
@@ -229,6 +240,33 @@ func (c *WarpstreamClient) Produce(ctx context.Context, record *kgo.Record, prom
 	// use a fresh produce time.
 	ensureRecordTimestamp(record, time.Now())
 	c.buffer.Add(ctx, routed)
+}
+
+// TryProduce is Produce: the client never holds franz-go's buffer and its own
+// buffer has no record or byte cap, so there is nothing to fail fast on with
+// kgo.ErrMaxBuffered.
+func (c *WarpstreamClient) TryProduce(ctx context.Context, record *kgo.Record, promise func(*kgo.Record, error)) {
+	c.Produce(ctx, record, promise)
+}
+
+var errRawProduceUnsupported = errors.New("warpstream: raw produce requests are not supported; use Produce or ProduceSync")
+
+// Request is kgo.Client.Request, except that produce requests are rejected:
+// they would bypass the client's per-agent cancel coordination.
+func (c *WarpstreamClient) Request(ctx context.Context, req kmsg.Request) (kmsg.Response, error) {
+	if req.Key() == kmsg.Produce.Int16() {
+		return nil, errRawProduceUnsupported
+	}
+	return c.kc.Request(ctx, req)
+}
+
+// RequestSharded is kgo.Client.RequestSharded, except that produce requests
+// are rejected, as in Request.
+func (c *WarpstreamClient) RequestSharded(ctx context.Context, req kmsg.Request) []kgo.ResponseShard {
+	if req.Key() == kmsg.Produce.Int16() {
+		return []kgo.ResponseShard{{Meta: kgo.BrokerMetadata{NodeID: -1}, Req: req, Err: errRawProduceUnsupported}}
+	}
+	return c.kc.RequestSharded(ctx, req)
 }
 
 // ProduceSync produces records and blocks until each has been
@@ -405,8 +443,43 @@ func (c *WarpstreamClient) Close() {
 		c.refreshWG.Wait()
 		c.buffer.Close()
 		c.hedger.Close()
-		c.Client.Close()
+		c.directProducer.close()
+		c.kc.Close()
 	})
+}
+
+// Ping checks that a broker is reachable, as kgo.Client.Ping does.
+func (c *WarpstreamClient) Ping(ctx context.Context) error {
+	return c.kc.Ping(ctx)
+}
+
+// ForceMetadataRefresh triggers a franz-go metadata refresh, as
+// kgo.Client.ForceMetadataRefresh does. The agent pool refreshes on its own
+// schedule and is not affected.
+func (c *WarpstreamClient) ForceMetadataRefresh() {
+	c.kc.ForceMetadataRefresh()
+}
+
+// RequestCachedMetadata returns metadata from franz-go's cache, as
+// kgo.Client.RequestCachedMetadata does.
+func (c *WarpstreamClient) RequestCachedMetadata(ctx context.Context, req *kmsg.MetadataRequest, limit time.Duration) (*kmsg.MetadataResponse, error) {
+	return c.kc.RequestCachedMetadata(ctx, req, limit)
+}
+
+// OptValue returns the value of a franz-go option, as kgo.Client.OptValue does.
+func (c *WarpstreamClient) OptValue(opt any) any {
+	return c.kc.OptValue(opt)
+}
+
+// OptValues returns the values of a franz-go option, as kgo.Client.OptValues does.
+func (c *WarpstreamClient) OptValues(opt any) []any {
+	return c.kc.OptValues(opt)
+}
+
+// Context returns a context that is canceled when the client is closed, as
+// kgo.Client.Context does.
+func (c *WarpstreamClient) Context() context.Context {
+	return c.kc.Context()
 }
 
 // refreshBackoff paces on-demand Metadata fetches. The delay starts at floor,
@@ -513,8 +586,10 @@ func (c *WarpstreamClient) refreshPool(trigger metadataRefreshTrigger) {
 	if len(removed) > 0 {
 		c.tracker.PurgeAgents(removed)
 	}
-	c.demoter.Refresh(c.pool.Agents())
-	c.noteAgentAddresses(beforeAddresses, membershipChanged(before, c.pool.Agents()))
+	agents := c.pool.Agents()
+	c.directProducer.retainAgents(agents)
+	c.demoter.Refresh(agents)
+	c.noteAgentAddresses(beforeAddresses, membershipChanged(before, agents))
 	// Nudge so a stand-in does not wait for the next periodic tick. Produce does
 	// not block. The refresh loop paces the follow-up.
 	c.noteLeaderDrops(dropped, true)
@@ -744,7 +819,7 @@ func recordErrFromResult(res ProduceResult, topic string, partition int32) error
 // newKgoClient constructs the kgo.Client used by the WarpstreamClient for
 // connection management and metadata. It wires the kprom transport-metrics
 // hook (registered on reg) alongside any caller hooks from cfg.
-func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kgo.Client, error) {
+func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer, conns *connTracker, extraHooks ...kgo.Hook) (*kgo.Client, error) {
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Address...),
 		kgo.ClientID(cfg.ClientID),
@@ -766,7 +841,7 @@ func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kg
 		kgo.AlwaysRetryEOF(),
 
 		// Mirror the warpstream-side producer settings so direct Produce calls
-		// on the embedded kgo.Client (e.g. benchmarks, tests) honour the same
+		// on the internal kgo.Client (e.g. benchmarks, tests) honour the same
 		// batching configuration. The wrapping ProduceSync path does not use
 		// kgo's producer, so these are no-ops in normal operation.
 		kgo.ProducerLinger(cfg.Linger),
@@ -780,18 +855,36 @@ func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kg
 		// can't decode.
 		kgo.MaxVersions(produceMaxVersions()),
 	}
-	if cfg.Dialer != nil {
-		opts = append(opts, kgo.Dialer(cfg.Dialer))
+	// Dial through conns so agent resets can retire produce connections.
+	// franz-go rejects Dialer with DialTLSConfig, so TLS is layered here
+	// exactly as franz-go's default dialer does it.
+	dial := cfg.Dialer
+	if dial == nil {
+		netDialer := &net.Dialer{Timeout: cfg.DialTimeout}
+		dial = netDialer.DialContext
+		if cfg.TLSEnabled {
+			dial = func(ctx context.Context, network, host string) (net.Conn, error) {
+				c := cfg.TLSConfig.Clone()
+				if c.ServerName == "" {
+					server, _, err := net.SplitHostPort(host)
+					if err != nil {
+						return nil, fmt.Errorf("unable to split host:port for dialing: %w", err)
+					}
+					c.ServerName = server
+				}
+				return (&tls.Dialer{NetDialer: netDialer, Config: c}).DialContext(ctx, network, host)
+			}
+		}
+	} else if cfg.TLSEnabled {
+		return nil, errors.New("cannot set both Dialer and DialTLSConfig")
 	}
-	if cfg.TLSEnabled {
-		opts = append(opts, kgo.DialTLSConfig(cfg.TLSConfig))
-	}
+	opts = append(opts, kgo.Dialer(conns.dialer(dial)))
 	opts = append(opts, cfg.SASLOptions...)
 
 	// kprom tracks the transport-level metrics. The filtering registerer drops
 	// the producer-state metrics this client tracks itself. Caller hooks are appended on top.
 	kpromMetrics := newKpromMetrics(newFilteringRegisterer(reg, kpromProducerStateMetricNames...))
-	hooks := append([]kgo.Hook{kpromMetrics}, cfg.Hooks...)
+	hooks := append(append([]kgo.Hook{kpromMetrics, conns}, extraHooks...), cfg.Hooks...)
 	opts = append(opts, kgo.WithHooks(hooks...))
 
 	return kgo.NewClient(opts...)
@@ -824,7 +917,7 @@ func (nopLogger) Level() kgo.LogLevel              { return kgo.LogLevelNone }
 func (nopLogger) Log(kgo.LogLevel, string, ...any) {}
 
 // log emits msg through logger only when level is enabled, matching how the
-// embedded franz-go client gates its own logs by Logger.Level().
+// internal franz-go client gates its own logs by Logger.Level().
 func log(logger kgo.Logger, level kgo.LogLevel, msg string, keyvals ...any) {
 	if level <= logger.Level() {
 		logger.Log(level, msg, keyvals...)
